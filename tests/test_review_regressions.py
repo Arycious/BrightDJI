@@ -357,6 +357,7 @@ def test_uninstall_everything_enables_session_adb_and_cleans_all() -> None:
         side_effect=[
             _adb_result("RUN=0\nV0=0\nSUP=0\n"),  # what runs
             _adb_result("MENU=1\nEXP=0\nBUNDLE=1\nSCRATCH=1\n"),  # what is installed
+            _adb_result(""),  # _vendor_lock_there check
             _adb_result(""),  # rm -rf /data/dji/analog ...
         ]
     )
@@ -373,7 +374,7 @@ def test_uninstall_everything_enables_session_adb_and_cleans_all() -> None:
     assert "Disconnect USB and reboot your goggles" in msg
     assert "Persistent Root" in msg
     assert "Native Settings > Analog menu" in msg
-    rm_cmd = ctl.dev.shell.call_args_list[2].args[0]
+    rm_cmd = ctl.dev.shell.call_args_list[3].args[0]
     assert "[n]3_menu_supervisor.sh" in rm_cmd
     assert "[n]3_video0_rx" in rm_cmd
 
@@ -427,12 +428,15 @@ def test_uninstall_everything_handles_legacy_partial_installs() -> None:
         shell_calls.append(cmd)
         if "echo RUN=0" in cmd or "echo RUN=1" in cmd:
             return subprocess.CompletedProcess(["adb"], 0, probe_out, "")
+        if "cat owner rc" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, f"{ctl._vendor_token} 0\n", "")
         if "mod_pc_display_exp.so ] && echo EXISTS" in cmd:
             return subprocess.CompletedProcess(["adb"], 0, "GONE\n", "")
         if "/proc/mounts" in cmd:
             return subprocess.CompletedProcess(["adb"], 0, "/dev/block/vendor /vendor ext4 ro,relatime 0 0\n", "")
         return subprocess.CompletedProcess(["adb"], 0, "", "")
 
+    ctl._vendor_token = "tok-exp"
     ctl.dev.shell = MagicMock(side_effect=fake_shell)  # type: ignore[method-assign]
     ctl.dev.check_persistent_root = MagicMock(return_value=(False, "NOT INSTALLED"))  # type: ignore[method-assign]
     ctl.remove_native_menu = MagicMock(return_value=(True, "Removed menu"))  # type: ignore[method-assign]

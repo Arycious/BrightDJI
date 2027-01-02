@@ -35,6 +35,10 @@ def bundled_analog_dir() -> Path:
     return resource_root() / "device" / "prebuilt" / "analog"
 
 
+def bundled_avatar_dir() -> Path:
+    return resource_root() / "device" / "prebuilt" / "avatar"
+
+
 def bundled_launcher_sh() -> Path:
     return resource_root() / "device" / "scripts" / "run_pcd_exp.sh"
 

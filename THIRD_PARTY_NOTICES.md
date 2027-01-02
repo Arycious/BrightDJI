@@ -25,17 +25,21 @@ corresponding source or a written offer for it (section 5).
 - `src/openn3display/` except `elf_validate.py`
 - `host/dxgi-nvenc-sender/n3_dxgi_nvenc.cpp`, `build.ps1`
 - `device/video0-rx/`
+- `device/avatar-ofdm/` (`n3_avatar_daemon.c`, `n3_avatar_disp.c`, `n3_avatar_disp_policy.h`, `avatar_shm.h`, `ar9201_link.h`, `s2_avatar_trx_ctl.h`, `dsp/n3_avatar_dsp_overlay.h`, `s2_avatar_rf_switch.sh`, `n3_avatar_launcher.sh`, `build_avatar.ps1`): 100% clean-room first-party GPL-3.0-or-later Walksnail Avatar v2 (AR9201 Mini 1S / V2 / Moonlight & AR8030) receiver, Soft-Chase HARQ + NEON IEEE-802.16e QC-LDPC codec, CEVA-X VLIW 4R-MRC overlay (built by `tools/cevax_asm.py` strictly from MIT-licensed `LAP87/OpenDJI` `findings/dsp/` and `old-Jerry/sparrow2-research` hardware documentation), Lock-Free Zero-Copy SHM ring, and DUSS HAL VC8000D HEVC + NEON Luma-CAS + VSYNC Phase-Lock renderer for DJI Goggles N3 (`e3t_zv300`)
 - `device/analog-sdr/`: `n3_analog_disp.c`, `mod_n3_menu.c`, `n3_shm.h`,
   `n3_conf.h`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`,
   `n3_custom_osd.h`, `n3_jpeg_enc.h`, `n3_dhcp_plugplay.h`, `n3_dji_tap.h`,
   `n3_aoa_stream.h`, `n3_field_stream.h`, `n3_analog_boost.h`, `n3_ext_bridge.h`,
-  `n3_o4_grap_osd.h`, `n3_osd_warn_icons.h`, `n3_disp_policy.h`, `n3_lat_stats.h`,
-  `n3_ui_cache.h`, `n3_beam.h`, `n3_lcd_phase.h`, `n3_lcd_regs.h`, `n3_buzzer.h`,
+  `n3_o4_grap_osd.h`, `n3_osd_warn_icons.h`, `n3_logo_redirect.h`, `n3_crt.h`,
+  `n3_o4_race_boost.h`, `o4_race_boost_logic.h`, `n3_disp_policy.h`, `n3_lat_stats.h`,
+  `n3_ui_cache.h`, `n3_beam.h`, `n3_lcd_phase.h`, `n3_lcd_regs.h`, `n3_log_pipe.h`, `n3_buzzer.h`,
   `n3_overlay_yuv.h`, `n3_scale_yuv.h` (section 3.2), `n3_guard.h`, `n3_avc.h`,
   `n3_avc_queue.h`, `n3_mp4.h`, `n3_dvr.h`, `n3_play.h`, `make_ui_font.ps1`,
   `build_userspace.ps1`, `build_hooks.ps1`, `*.sh`, `n3_lk_load.c`,
   `n3_lk_load.h`, `n3_lk_probe.py`, and the tests `test_n3_*.c`
-- `mobile-motorola/` (Android USB-AOA live viewer & iPhone/browser Wi-Fi hotspot relay)
+- `mobile-motorola/` (Android USB-AOA / UVC / RMVT / LogicLink live viewer & iPhone/browser Wi-Fi hotspot relay; LogicLink AOA protocol in `LogicLinkAoaHelper.java` adapted from `350d/metastreamer`, GPL-3.0)
+- `src/openn3display/g2_stock_bridge.py`: DUML V1 Virtual-Flight control handshake and H.264 fragmenter adapted from `Ammaar-Alam/goggles-bridge` (Copyright (c) 2026 Ammaar Alam, GPL-3.0-or-later, https://github.com/Ammaar-Alam/goggles-bridge)
+- `src/openn3display/rmvt_live_out.py` and `src/openn3display/multi_fonts.py`: clean-room GPL-3.0-or-later implementations interoperable with `fpv-wtf/voc-poc` (MIT) `RMVT` handshake and `fpv-wtf/msp-osd` (GPL-3.0) 4-page PNG font layout
 - `tests/`, `tools/`, `build_exe.ps1`
 - the documentation and pictures of this project
 
@@ -48,7 +52,7 @@ corresponding source or a written offer for it (section 5).
 - everything under `device/analog-sdr/sdr/` (`cvbs/*`, `dvr_mjpeg.h`,
   `s2_cp_offload.h`, `s2_dcf.h`, `sdr_gain.h`, `sdr_shm3.h`, `video_lock.h`,
   `sdr_command_reader.h`, `analg3n_version.h`, `n3_fast_gain.h`,
-  `n3_agc_step.h`, `n3_path_align.h`, `n3_freeze.h`, `n3_log_ring.h`, `n3_rt_budget.h`, `s2_rate.h`, `n3_gain_map.h`, `n3_scan_slot.h`, and the tests)
+  `n3_agc_step.h`, `n3_path_align.h`, `n3_freeze.h`, `n3_field_clock.h`, `n3_log_ring.h`, `n3_rt_budget.h`, `n3_rt_sig.h`, `s2_rate.h`, `n3_gain_map.h`, `n3_scan_slot.h`, and the tests)
 
 These files descend from the AnalG3N `sdr/` tree after its relicensing to
 GPL-3.0-or-later (AnalG3N commit `2365b05`, 2026-12-09), which itself grew from
@@ -56,7 +60,15 @@ the MIT OpenDJI `sdr/` code. `sdr/s2_dcf.h` started as the circle-fit DC
 tracker that AnalG3N ported from djAI `73dd169` (MIT). The fit has been rewritten
 here; its chord equation and 64-bit helpers remain from djAI, whose notice is
 reproduced in section 4.2. The weak-signal acquisition in `sdr/cvbs/cvbs_sync.c` follows analog-n3
-`3cb70da` (GPL-3.0-or-later, Tamer Vassib).
+`3cb70da` (GPL-3.0-or-later, Tamer Vassib). Sample-clock field timing (`sdr/n3_field_clock.h`),
+sudden-light / bright-LED sync holdover, noise-gated DC-jump streak repair, antenna-switch sync
+retention, and QUAD MP4 half-row fallback (`n3_avc.h`) incorporate upstream `OpenN3Display`
+contributions by NatasFX (GPL-3.0-or-later, PRs `#73` & `#74`). RT signal 37 survival (`sdr/n3_rt_sig.h`),
+receiver auto-restart (`--resume` / `rx_state`), Core 1-2 decode pinning (PR `#85`), async renderer log pipe
+(`n3_log_pipe.h`), L1C quick-DC dash fix (`LK_QUICK_DC`), DJI album `media_player_refresh`, quick-restart
+Persistent Root hardening (`#70`), clean Uninstall leftovers, v0.7.2 DVR save verification / receiver restart
+hardening (PR `#89`), `/vendor` window ownership + toybox `grep -E` fix (PR `#90`), and authoritative `ro.build.version.incremental` (`29024` = `01.00.0900`) firmware profile checks (PR `#93`) incorporate upstream
+`OpenN3Display` fixes (Copyright (c) 2026 nitinbngowda, GPL-3.0-or-later).
 
 ### MIT (`LICENSE-MIT`)
 
@@ -72,7 +84,7 @@ From other projects, so their licence stays:
 ### 1.1 Linking permission (GPL-3.0 section 7)
 
 Four of our programs use closed libraries that come with the goggles or with the
-graphics driver: `n3_analog_disp`, `mod_n3_menu.so`, `n3_video0_rx` and
+graphics driver: `n3_analog_disp`, `n3_avatar_disp`, `mod_n3_menu.so`, `n3_video0_rx` and
 `n3_dxgi_nvenc.exe`. For the files listed above as our own code:
 
 > Additional permission under GNU GPL version 3 section 7: if you modify this

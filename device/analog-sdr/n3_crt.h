@@ -138,4 +138,148 @@ static inline void n3_crt_report_reset(n3_crt_state *s)
     s->tail_rows_sum = 0;
 }
 
+/* ---- Closed-loop adaptive CRT NTSC VSYNC pacer (Zero-Drift v2) ----
+ *
+ * At 59.94006 Hz (2145 x 1155 @ 148.5 MHz, 14.444 us/line):
+ * - VSYNC (2) + VBP (31) = 33 lines = 477 us before display row 0 starts scanning.
+ * - Last CRT strip (24 camera lines = 108 display rows, starting at row 972) starts
+ *   scanning at (33 + 972) * 14.444 us = 14516 us after VSYNC.
+ * - Measuring real top slack (row 0 scan start - Strip 0 completion) and bottom slack
+ *   (row 972 scan start - field commit completion) on every pinned field lets the pacer:
+ *     1. Tighten steady cameras smoothly from initial ~4.8 ms down to ~3.2-3.5 ms
+ *        (keeping ~950 us safety margin on the slowest field of every second),
+ *     2. Continuously compensate +/-0.42 ms/min camera-vs-LCD crystal drift with zero
+ *        driver pause and zero relock blackouts over 30+ minute flights,
+ *     3. Back off immediately within 1 s on jittery cameras and exponentially increase
+ *        the re-tighten cooldown so phase never oscillates. */
+#define N3_CRT_VBP_US         477
+#define N3_CRT_LAST_STRIP_US  14516
+#define N3_CRT_SLACK_LOW_US   350
+#define N3_CRT_SLACK_AIM_US   950
+#define N3_CRT_SLACK_HIGH_US  1550
+#define N3_CRT_PACE_STEP_MAX  1600
+enum {
+    N3_CRT_PACE_REST_S       = 5,   /* let n3_lcd_step finish & 600 ms VSYNC grid settle */
+    N3_CRT_PACE_FIRST_WAIT_S = 6,   /* initial tighten from safe 6200 us lock */
+    N3_CRT_PACE_WAIT_S       = 15,  /* steady-state tighten wait */
+    N3_CRT_PACE_WAIT_MAX_S   = 300, /* backoff cap for jittery cameras */
+    N3_CRT_PACE_TAKEN_BACK_S = 60   /* if backed off within 60 s of tightening, double wait */
+};
+
+typedef struct {
+    int32_t  least;          /* worst slack in the current 1 s (60-field) window */
+    int32_t  quiet_least;    /* worst slack across consecutive high-slack seconds */
+    int32_t  report_min;     /* worst slack in the current 2 s log window */
+    int      have_report;    /* 1 once at least one field was measured in this log window */
+    uint32_t fields;         /* fields counted in current 1 s window (0..59) */
+    uint32_t seconds;        /* elapsed pacing seconds */
+    uint32_t quiet;          /* consecutive high-slack seconds */
+    uint32_t wait;           /* required high-slack seconds before stepping earlier */
+    uint32_t rest;           /* cooldown seconds after issuing a step */
+    uint32_t earlier_at;     /* second of most recent earlier step (0 = none) */
+    uint32_t late_fields;    /* fields with slack < 0 in current 2 s log window */
+    uint32_t steps_issued;   /* non-zero phase steps issued in current 2 s log window */
+} n3_crt_pacer;
+
+static inline void n3_crt_pacer_init(n3_crt_pacer *p)
+{
+    p->least = 0;
+    p->quiet_least = 0;
+    p->report_min = 0;
+    p->have_report = 0;
+    p->fields = 0;
+    p->seconds = 0;
+    p->quiet = 0;
+    p->wait = N3_CRT_PACE_FIRST_WAIT_S;
+    p->rest = 0;
+    p->earlier_at = 0;
+    p->late_fields = 0;
+    p->steps_issued = 0;
+}
+
+/* Soft reset on temporary unpin (menu open): preserves adaptive jitter backoff `wait`. */
+static inline void n3_crt_pacer_pause(n3_crt_pacer *p)
+{
+    p->fields = 0;
+    p->quiet = 0;
+}
+
+/* Compute exact minimum beam-race slack (us, < 0 means LCD beam beat the renderer) for one NTSC field.
+ * `vs_us`: last VSYNC <= `finish_us`; `strip0_done_us`: 0 if Strip 0 was not separately timed. */
+static inline int32_t n3_crt_field_slack_us(uint64_t vs_us, uint64_t strip0_done_us, uint64_t finish_us)
+{
+    if (!vs_us || finish_us < vs_us) return 0;
+    const uint64_t elapsed = finish_us - vs_us;
+    /* If finish_us wrapped past the next VSYNC (elapsed < 4 ms), the bottom strip missed its refresh. */
+    int32_t bot_slack = elapsed < 4000u
+        ? (int32_t)N3_CRT_LAST_STRIP_US - (int32_t)(elapsed + N3_CRT_NTSC_PERIOD_US)
+        : (int32_t)N3_CRT_LAST_STRIP_US - (int32_t)elapsed;
+    if (strip0_done_us > 0u && strip0_done_us <= finish_us) {
+        const int64_t top_slack64 = (int64_t)(vs_us + (uint64_t)N3_CRT_VBP_US) - (int64_t)strip0_done_us;
+        if (top_slack64 > -20000 && top_slack64 < 20000 && (int32_t)top_slack64 < bot_slack)
+            return (int32_t)top_slack64;
+    }
+    return bot_slack;
+}
+
+/* Feed one field's measured slack (us). Returns VSYNC micro-step in us (>0 later, <0 earlier), or 0. */
+static inline int n3_crt_pace_step(n3_crt_pacer *p, int32_t slack_us)
+{
+    if (slack_us < 0) p->late_fields++;
+    if (!p->have_report || slack_us < p->report_min) {
+        p->report_min = slack_us;
+        p->have_report = 1;
+    }
+    if (!p->fields || slack_us < p->least) p->least = slack_us;
+    if (++p->fields < 60u) return 0;
+
+    const int32_t least = p->least;
+    p->fields = 0;
+    p->seconds++;
+    if (!p->wait) p->wait = N3_CRT_PACE_FIRST_WAIT_S;
+    if (p->rest) {
+        p->rest--;
+        p->quiet = 0;
+        return 0;
+    }
+    if (least < N3_CRT_SLACK_LOW_US) {
+        if (p->earlier_at && p->seconds - p->earlier_at <= N3_CRT_PACE_TAKEN_BACK_S) {
+            uint32_t next_wait = p->wait < N3_CRT_PACE_WAIT_S ? N3_CRT_PACE_WAIT_S : p->wait * 2u;
+            p->wait = next_wait > N3_CRT_PACE_WAIT_MAX_S ? N3_CRT_PACE_WAIT_MAX_S : next_wait;
+        }
+        p->earlier_at = 0;
+        p->quiet = 0;
+        p->rest = N3_CRT_PACE_REST_S;
+        int32_t later = N3_CRT_SLACK_AIM_US - least;
+        if (later > N3_CRT_PACE_STEP_MAX) later = N3_CRT_PACE_STEP_MAX;
+        p->steps_issued++;
+        return (int)later;
+    }
+    if (least < N3_CRT_SLACK_HIGH_US) {
+        p->quiet = 0;
+        return 0;
+    }
+    if (!p->quiet || least < p->quiet_least) p->quiet_least = least;
+    if (++p->quiet < p->wait) return 0;
+    p->quiet = 0;
+    if (p->wait < N3_CRT_PACE_WAIT_S) p->wait = N3_CRT_PACE_WAIT_S;
+    p->rest = N3_CRT_PACE_REST_S;
+    p->earlier_at = p->seconds;
+    int32_t earlier = p->quiet_least - N3_CRT_SLACK_AIM_US;
+    if (earlier > N3_CRT_PACE_STEP_MAX) earlier = N3_CRT_PACE_STEP_MAX;
+    p->steps_issued++;
+    return -(int)earlier;
+}
+
+static inline void n3_crt_pacer_report(n3_crt_pacer *p, int32_t *min_slack, uint32_t *late_out, uint32_t *steps_out)
+{
+    if (min_slack) *min_slack = p->have_report ? p->report_min : 0;
+    if (late_out) *late_out = p->late_fields;
+    if (steps_out) *steps_out = p->steps_issued;
+    p->have_report = 0;
+    p->report_min = 0;
+    p->late_fields = 0;
+    p->steps_issued = 0;
+}
+
 #endif /* N3_CRT_H */

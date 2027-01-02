@@ -572,6 +572,9 @@ static const char *ui_help(int tile, const char *value, int recording)
     case SET_PHONE_STREAM: return "Live stream to phone / view.local";
     case SET_ANALOG_BOOST:
         return UI_IS("CRT Race") ? "Zero-flip CRT + 1 antenna" : "Latency & signal boost profile";
+    case SET_STICK:
+        return UI_IS("180 deg") ? "All 4 directions flipped"
+             : UI_IS("Vertical") ? "Up and down flipped" : "Standard stick directions";
     default: return NULL;
     }
 #undef UI_IS
@@ -611,6 +614,7 @@ static const char *const ui_tile_labels[] = {
     [SET_DESPIKE] = "Streak filter", [SET_MONO_COMB] = "Mono comb", [SET_CHROMA_SMOOTH] = "Chroma smooth",
     [SET_WEAK_ADAPT] = "Weak-signal adapt", [SET_LOW_LATENCY] = "Low Latency Mode",
     [SET_PHONE_STREAM] = "Stream screen", [SET_ANALOG_BOOST] = "Boost profile",
+    [SET_STICK] = "5D Stick",
     [TILE_CHANNEL] = "Channel", [TILE_RECORD] = "Record",
     [TILE_FIND] = "Find channel", [TILE_CLIPS] = "Clips", [TILE_MORE] = "Settings", [TILE_LEAVE] = "Analog",
     [TILE_PICTURE] = "Picture", [TILE_FILTERS] = "Filters", [TILE_RECEIVER] = "Receiver",

@@ -546,7 +546,7 @@ def test_settle_block_is_shared_and_runs_before_every_stop() -> None:
     launcher = _settle_block("n3_analog_launcher.sh")
     supervisor = _settle_block("n3_menu_supervisor.sh")
     assert launcher.replace("echo \"dji_glasses", "log \"dji_glasses") == supervisor
-    assert "GLASSES_SETTLE_SEC=15" in launcher
+    assert "GLASSES_SETTLE_SEC=5" in launcher
     lw = _func(_read("n3_analog_launcher.sh"), "wait_glasses_stopped")
     assert lw.index("wait_glasses_settled") < lw.index("setprop dji.glasses_service 0")
     sw = _func(_read("n3_menu_supervisor.sh"), "stop_glasses_clean")
@@ -589,12 +589,12 @@ def test_settle_copies_stay_identical_apart_from_logging() -> None:
 
 @pytest.mark.parametrize("bound,stamp,expect", [
     (False, "bootA 1000", ""),        # UI not bound: nothing to wait for
-    (True, "bootA 995", "10"),        # bound 5 s ago: wait the other 10 s
+    (True, "bootA 998", "3"),         # bound 2 s ago: wait the other 3 s
     (True, "bootA 980", ""),          # bound 20 s ago: settled
-    (True, "bootZ 999", "15"),        # stamp from another boot: unknown age, full wait
-    (True, "", "15"),                 # no stamp: full wait, never skipped
-    (True, "bootA garbage", "15"),    # corrupt stamp: full wait, no arithmetic error
-    (True, "bootA 1300", "15"),       # clock went back: full wait
+    (True, "bootZ 999", "5"),         # stamp from another boot: unknown age, full wait
+    (True, "", "5"),                  # no stamp: full wait, never skipped
+    (True, "bootA garbage", "5"),     # corrupt stamp: full wait, no arithmetic error
+    (True, "bootA 1300", "5"),        # clock went back: full wait
 ])
 def test_wait_glasses_settled(tmp_path: Path, bound: bool, stamp: str, expect: str) -> None:
     block = _settle_block("n3_menu_supervisor.sh")

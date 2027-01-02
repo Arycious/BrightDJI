@@ -237,6 +237,51 @@ static ssize_t fake_read(int fd, void *buf, size_t cap) {
     fdt[i].pos = at + n;
     return (ssize_t)n;
 }
+static int write_fail;
+static ssize_t fake_write(int fd, const void *buf, size_t cap) {
+    int i = fd_slot(fd);
+    if (i < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    if (write_fail) {
+        errno = ENOSPC;
+        return -1;
+    }
+    int n = fdt[i].node;
+    if (fdt[i].pos + cap > sizeof node[n].data) {
+        errno = ENOSPC;
+        return -1;
+    }
+    memcpy(node[n].data + fdt[i].pos, buf, cap);
+    fdt[i].pos += cap;
+    if (fdt[i].pos > node[n].len)
+        node[n].len = fdt[i].pos;
+    node[n].mtime = fake_time(NULL);
+    return (ssize_t)cap;
+}
+static int fake_rename(const char *from, const char *to) {
+    int fi = fs_ours(from) ? fs_find(from) : -1;
+    if (fi < 0) {
+        errno = ENOENT;
+        return -1;
+    }
+    int ti = fs_ours(to) ? fs_find(to) : -1;
+    if (ti >= 0) {
+        name[ti].node = name[fi].node;
+    } else {
+        int slot = -1;
+        for (int k = 0; k < NAMES && slot < 0; k++)
+            if (name[k].node < 0)
+                slot = k;
+        CHECK(slot >= 0);
+        snprintf(name[slot].path, sizeof name[slot].path, "%s", to);
+        name[slot].node = name[fi].node;
+    }
+    name[fi].node = -1;
+    name[fi].path[0] = 0;
+    return 0;
+}
 static int fake_close(int fd) {
     int i = fd_slot(fd);
     if (i < 0) {
@@ -512,6 +557,8 @@ char **test_environ;
 /* ---- Route n3_dvr.h's OS calls to the doubles ---- */
 #undef open
 #undef read
+#undef write
+#undef rename
 #undef close
 #undef unlink
 #undef access
@@ -527,6 +574,8 @@ char **test_environ;
 #undef environ
 #define open(...) fake_open(__VA_ARGS__)
 #define read(fd, buf, n) fake_read(fd, buf, n)
+#define write(fd, buf, n) fake_write(fd, buf, n)
+#define rename(a, b) fake_rename(a, b)
 #define close(fd) fake_close(fd)
 #define stat(path, st) fake_stat(path, st)
 #define fstat(fd, st) fake_fstat(fd, st)
@@ -565,6 +614,7 @@ static input_ctl_t ic;
 
 static void reset(void) {
     fs_reset();
+    write_fail = 0;
     memset(&proc, 0, sizeof proc);
     mono_us = 5000000000ULL; /* whole seconds, so wall-clock ages are exact */
     wall_offset = 0;
@@ -636,10 +686,19 @@ static void test_watchdog_rule_and_status_parser(void) {
     CHECK(!avc_watchdog_due(1, 0, 3600000000ULL)); /* a fresh heartbeat counts, not the run time */
     char state[48] = "", file[40] = "";
     unsigned segment = 7;
-    CHECK(!avc_status_read(state, sizeof state, &segment, file, sizeof file) && segment == 7);
+    int active = 99;
+    CHECK(!avc_status_read(&active, state, sizeof state, &segment, file, sizeof file) && segment == 7 && active == 99);
     worker_status(1, "/mnt/media_rw/sdcard0/DCIM/100MEDIA/N3_0042.mp4", 3, "error:storage full");
-    CHECK(avc_status_read(state, sizeof state, &segment, file, sizeof file));
-    CHECK(!strcmp(state, "error:storage full") && segment == 3 && !strcmp(file, "N3_0042.mp4"));
+    CHECK(avc_status_read(&active, state, sizeof state, &segment, file, sizeof file));
+    CHECK(active == 1 && !strcmp(state, "error:storage full") && segment == 3 && !strcmp(file, "N3_0042.mp4"));
+    /* Hostile/damaged avc.status must be rejected cleanly without clobbering outputs. */
+    fs_write("avc.status", "recording=0\r\nstate=saved\r\n");
+    CHECK(!avc_status_read(&active, state, sizeof state, &segment, file, sizeof file));
+    fs_write("avc.status", "recording=0\nstate=saved\nstate=saved\n");
+    CHECK(!avc_status_read(&active, state, sizeof state, &segment, file, sizeof file));
+    fs_write("avc.status", "recording=0\ndvr_file=/sd/..\nstate=saved\n");
+    file[0] = 'x';
+    CHECK(avc_status_read(&active, state, sizeof state, &segment, file, sizeof file) && file[0] == '\0');
     CHECK(fs_open_fds() == 0);
 }
 
@@ -735,7 +794,9 @@ static void test_worker_failure_causes(void) {
             CHECK(0);
         }
         CHECK(worker == 0 && dvr_notice_bad && count_sent("record-start\n") == cases[i].avi);
-        CHECK(!fs_exists("avc.request") && fs_exists("avc.status") == (!cases[i].sig && !cases[i].code));
+        /* A worker that exited cleanly or gave its own error:<cause> without AVI fallback keeps avc.status for the PC. */
+        int keep_status = (!cases[i].sig && !cases[i].code) || (!cases[i].sig && !cases[i].avi && !strncmp(cases[i].state, "error:", 6));
+        CHECK(!fs_exists("avc.request") && fs_exists("avc.status") == keep_status);
         CHECK(proc.terms == 0 && proc.kills == 0);
     }
 }

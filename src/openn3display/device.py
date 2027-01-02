@@ -80,8 +80,10 @@ echo $((EARLY + 1)) > /cache/upgrade_test/early_boots
 # 1) Arm the next boot. upgrade_test clears the trigger just before it starts this
 # script, so a boot that ends before the trigger is written again loses ADB and the
 # menu (2026-12-15, boot 313; v0.6.2 field report after reboot,sysmode, where the
-# background job had not run yet). So the trigger is written here in the foreground,
-# before any background job starts, and then checked once a second for 20 s. After 3
+# background job had not run yet). It also clears the trigger a second time when it
+# exits, just after this script has started (2026-12-27, boot 411: switched off and on
+# with the USB cable in). So the trigger is written here in the foreground, before any
+# background job starts, and then checked for 20 s: every 0.1 s at first. After 3
 # boots in a row that ended within 60 s, wait 8 s first and skip on_boot.sh (section
 # 3): a start that keeps failing then ends in a stock boot. The count is cleared only
 # at 60 s, so a boot that ends while the menu attaches (15-30 s after boot) still counts.
@@ -93,12 +95,12 @@ arm() {
      ! grep -q client_saved_cmd_size /cache/upgrade_test/upgrade_info 2>/dev/null; then
     printf '%s' "$CMD" > /cache/upgrade_test/UP_INFO_BLK_UP_TEST_SAVED_CMD
     printf 'upgrade_tag:client_saved_cmd_size\\nvalue:0x%x\\n' "$LEN" > /cache/upgrade_test/upgrade_info
+    # Only these two files: a full sync is slow while the goggles start.
+    busybox fsync /cache/upgrade_test/UP_INFO_BLK_UP_TEST_SAVED_CMD /cache/upgrade_test/upgrade_info || sync
     log "rearmed_boot_${BOOT}_$(date +%s) len=${LEN}"
-    sync
   fi
 }
 [ "$EARLY" -ge 3 ] || arm
-sync
 (
   WAITED=0
   if [ "$EARLY" -ge 3 ]; then
@@ -107,9 +109,9 @@ sync
     WAITED=8
   fi
   I=0
-  while [ $I -lt 20 ]; do
+  while [ $I -lt 47 ]; do
     arm || exit 0
-    sleep 1
+    if [ $I -lt 30 ]; then sleep 0.1; else sleep 1; fi
     I=$((I + 1))
   done
   sleep $((60 - 20 - WAITED))
@@ -118,9 +120,9 @@ sync
   sync
 ) >/dev/null 2>&1 </dev/null &
 
-# 2) Persistent root ADB after setup_usb.sh completes
+# 2) Persistent root ADB after setup_usb.sh completes (persist.sh runs at ~9 s, after setup_usb)
 (
-  sleep 6
+  sleep 1
   CUR=$(getprop sys.usb.config)
   case "$CUR" in
     *adb*)
@@ -129,17 +131,16 @@ sync
     *)
       setprop service.adb.root 1
       setprop sys.usb.config none
-      sleep 1
+      usleep 400000 2>/dev/null || sleep 1
       setprop sys.usb.config rndis,mass_storage,bulk,acm,adb
-      sleep 1
+      usleep 400000 2>/dev/null || sleep 1
       log "adb_enabled_boot_${BOOT} cfg=$(getprop sys.usb.config)"
       ;;
   esac
 ) >/dev/null 2>&1 </dev/null &
 
-# 3) Optional standalone user boot hook (/data/dji/on_boot.sh)
+# 3) Immediate standalone user boot hook (/data/dji/on_boot.sh — early_boots 3-strike guard preserved!)
 (
-  sleep 10
   if [ "$EARLY" -ge 3 ]; then
     log "on_boot_skipped_boot_${BOOT} early_boots=${EARLY}"
   elif [ -f /data/dji/on_boot.sh ]; then
@@ -153,6 +154,12 @@ sync
 # What install_persistent_root put on the goggles. su may not read /cache/upgrade_test,
 # and asking the USB helper restarts ADB, so the script's hash is kept here as well.
 PERSIST_RECORD = "/data/dji/.n3_persist.sha256"
+# Run by dji_services in PERSIST_DIR. persist.sh goes first: its re-arm loop stops when the file is gone.
+# A start command for another script stays, with its trigger.
+PERSIST_REMOVE = (
+    "S=UP_INFO_BLK_UP_TEST_SAVED_CMD; rm -f persist.sh; "
+    "grep -q upgrade_test/persist.sh $S && rm -f $S upgrade_info; rm -f persist.log early_boots; sync"
+)
 PERSIST_HASH = hashlib.sha256(PERSIST_SCRIPT.encode("utf-8")).hexdigest()
 
 PersistState = Literal["on", "older", "restart", "off"]
@@ -380,6 +387,7 @@ class DeviceController:
 
     def _run(self, cmd: list[str], timeout: float = 20.0, **text: str) -> subprocess.CompletedProcess:
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        text.setdefault("errors", "replace")
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=flags, **text)
 
     def adb_command(self, *args: str) -> list[str]:
@@ -553,13 +561,14 @@ class DeviceController:
     def run_in_dji_services(self, command: str, timeout: float = 45.0) -> tuple[int, str]:
         """Execute a device shell command inside the `dji_services` domain via OpenDJI's USB helper."""
         global _LAST_ADB_RESTART_AT
+        from .goggles_detect import is_usb_or_adb_non_n3
         from .usb_state import detect_goggles_usb_model
 
-        if detect_goggles_usb_model() == "integra_halo":
-            return 1, (
-                "BRICK-SAFETY BLOCK: DJI Goggles Integra/2 (HaloOS PID_0021) erkannt. "
-                "N3 USB-Trigger (blackbox 19/31) ist für Integra gesperrt."
-            )
+        blocked_non_n3, block_reason = is_usb_or_adb_non_n3(
+            self.cfg, usb_model_fn=detect_goggles_usb_model
+        )
+        if blocked_non_n3:
+            return 1, block_reason
         opendji_root = find_opendji_root(self.cfg.opendji_root)
         tools_root = Path(opendji_root) / "tools" / "root"
         if not package_check.complete(opendji_root):
@@ -1322,7 +1331,7 @@ class DeviceController:
         rc, err = self.run_in_dji_services(cmd)
         if rc != 0:
             return False, "", f"{PERSIST_UNKNOWN} (rc={rc}): {err}"
-        raw = self.shell(f"cat {probe_out} 2>/dev/null").stdout.strip()
+        raw = self.shell(f"cat {probe_out} 2>/dev/null; rm -f {probe_out}").stdout.strip()
         m = re.match(r"([0-9a-fA-F]{64})\b", raw)
         if not m and not raw.startswith("ARMED"):
             return False, "", "NOT INSTALLED"
@@ -1513,6 +1522,18 @@ class DeviceController:
             "Next step: reboot goggles once and click Refresh Status to verify untethered boot re-arm.",
         )
 
+    def clear_persistent_root_leftovers(self) -> tuple[bool, str]:
+        """Remove what a Persistent Root that is no longer armed left in /cache/upgrade_test.
+
+        DJI's program clears the trigger at every start, so persist.sh and its logs stay when the script
+        could not arm the next start. Another program's persist.sh stays (every release's script names OpenN3Display).
+        """
+        rc, err = self.run_in_dji_services(
+            f"cd {PERSIST_DIR} || exit 0; [ ! -f persist.sh ] || grep -q OpenN3Display persist.sh || exit 0; "
+            + PERSIST_REMOVE
+        )
+        return rc == 0, err
+
     def uninstall_persistent_root(self) -> tuple[bool, str]:
         """Remove `/cache/upgrade_test/persist.sh` and trigger files so goggles boot 100% stock."""
         if self.cfg.auto_enable_adb:
@@ -1521,11 +1542,7 @@ class DeviceController:
                 return False, msg_adb
 
         self._log("Removing /cache/upgrade_test persistence files...")
-        rc, err = self.run_in_dji_services(
-            # persist.sh goes first: its re-arm loop stops when the file is gone.
-            f"cd {PERSIST_DIR} || exit 0; rm -f persist.sh; "
-            "rm -f UP_INFO_BLK_UP_TEST_SAVED_CMD upgrade_info persist.log early_boots; sync"
-        )
+        rc, err = self.run_in_dji_services(f"cd {PERSIST_DIR} || exit 0; " + PERSIST_REMOVE)
         if rc != 0:
             return False, f"Failed removing persistence files (rc={rc}): {err}"
         self.shell(

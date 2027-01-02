@@ -119,6 +119,7 @@ class StreamConfig:
     csv_log_path: str = ""
     update_checks: bool = True  # look for a new version of this app on GitHub
     update_channel: str = "stable"  # "stable" or "prerelease"
+    language: str = ""  # "" = auto-detect OS language, or one of i18n.VALID_LANGUAGES
     omx: OmxConfig = field(default_factory=OmxConfig)
 
     def effective_host(self) -> str:
@@ -189,6 +190,8 @@ class StreamConfig:
             raise ValueError("update_checks must be true or false")
         if self.update_channel not in VALID_UPDATE_CHANNELS:
             raise ValueError(f"Unsupported update_channel: {self.update_channel!r} (stable or prerelease)")
+        if not isinstance(self.language, str):
+            raise ValueError(f"language must be text, not {self.language!r}")
         self.omx.validate()
 
     def to_dict(self) -> dict:

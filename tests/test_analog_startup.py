@@ -159,7 +159,7 @@ def _receiver() -> str:
     lost = _between(DAEMON, "if (g_stream_err_site == 5u) g_ant_probe_rem = 0u;", "last_recov_us = 0ULL;\n")
     recover = _between(DAEMON, "} else if (cur_mode == 1 && fd < 0) {", "            sleep_ms(50);\n")[2:]
     return RADIO + run + ensure + f'''
-static int cur_mode, fd = -1, worker_ok = 1;
+static int cur_mode, fd = -1, worker_ok = 1, resumed;
 static u32 cur_freq = 5806u, cur_band = 4u, cur_ch = 5u, cur_ant = 5u;
 static u64 t_start;
 static struct odji_rsp rsp;

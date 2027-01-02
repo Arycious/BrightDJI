@@ -8,11 +8,16 @@ param(
     [switch]$Rebase,
     [switch]$AutoStash,
     [switch]$SkipRebuild,
-    [switch]$SkipExe
+    [switch]$SkipExe,
+    [switch]$CheckEcosystem
 )
 $ErrorActionPreference = 'Stop'
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
+    if ($CheckEcosystem -and (Test-Path -LiteralPath '.venv/Scripts/python.exe')) {
+        Write-Host 'Checking all 21 tracked multi-goggles upstream repositories (tools/upstream_repos.json)...'
+        & .\.venv\Scripts\python.exe tools/check_upstream_updates.py
+    }
     $remotes = git remote
     if ($remotes -notcontains 'upstream') {
         Write-Host "Adding upstream remote -> $UpstreamUrl"

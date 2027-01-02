@@ -23,7 +23,7 @@ from . import bundle as _bundle
 from .bundle import ANALOG_FILES, DEVICE_ANALOG_HOME, SUMS_NAME, Installed
 from .compat import check_device_compatibility
 from .config import StreamConfig
-from .device import PERSIST_UNKNOWN, DeviceController
+from .device import DEVICE_SCRATCH, PERSIST_RECORD, PERSIST_UNKNOWN, DeviceController
 from .paths import bundled_analog_dir
 
 FPV_BANDS: dict[str, list[int]] = {
@@ -45,15 +45,88 @@ DEVICE_LAUNCHER = f"{DEVICE_ANALOG_HOME}/n3_analog_launcher.sh"
 START_LOG = "/data/local/tmp/odji/analog_start.log"
 DEVICE_MENU_SUPERVISOR = f"{DEVICE_ANALOG_HOME}/n3_menu_supervisor.sh"
 DEVICE_MENU_SO = "/vendor/mod_n3_menu.so"
+DVR_FOLDER = "/data/local/tmp/odji/dvr"  # recordings of older versions and of our bench tests
 DVR_ROOTS = (
     "/mnt/media_rw/sdcard0/DCIM/100MEDIA",
     "/mnt/media_rw/sdcard0/DCIM/OpenN3Display",
     "/sdcard/DCIM/OpenN3Display",
     "/mnt/media_rw/emulated/DCIM/OpenN3Display",
-    "/data/local/tmp/odji/dvr",
+    DVR_FOLDER,
     "/mnt/media_rw/sdcard0/DCIM/AnalG3N",
     "/sdcard/DCIM/AnalG3N",
 )
+
+
+# The recorder's avc.status between two marks, so nothing around it can be taken for a line of it. As hex digits: the
+# answer of adb is read as text, and there a \r or \r\n becomes a \n, so a damaged status would look whole. Not more than
+# the 512 bytes that n3_dvr.h has room for.
+def _show_avc_status(path: str = "/data/local/tmp/odji/avc.status") -> str:
+    return (
+        f"printf '__STATUS_HEX_BEGIN__\\n'; if [ -f {path} ]; then "
+        f"dd if={path} bs=512 count=1 2>/dev/null | od -v -An -tx1 2>/dev/null; fi; "
+        "printf '__STATUS_HEX_END__\\n'"
+    )
+
+
+_SHOW_AVC_STATUS = _show_avc_status()
+_AVC_KEYS = ("recording", "dvr_frames", "dvr_file", "segment", "state")
+_AVC_STATUS_MAX = 511  # avc_status_read() takes a file of this size for a cut one
+
+
+def _split_status(out: str) -> tuple[str, bytes | str | None]:
+    """What a command said around avc.status, and avc.status exactly as it is. None: there are no marks.
+
+    Empty if the answer broke off or is damaged: that is no status. The marks without HEX have the text itself between
+    them; the goggles are not asked for that any more, only tests use it.
+    """
+    before, begin, rest = out.partition("__STATUS_HEX_BEGIN__\n")
+    if begin:
+        digits, end, after = rest.partition("__STATUS_HEX_END__")
+        try:
+            return before + after, bytes.fromhex(digits) if end else b""
+        except ValueError:
+            return before + after, b""
+    before, begin, rest = out.partition("__STATUS_BEGIN__\n")
+    if not begin:
+        return out, None
+    text, end, after = rest.rpartition("__STATUS_END__")
+    return before + after, text if end else ""
+
+
+def _parse_avc_status(status: bytes | str) -> dict[str, str] | None:
+    """The lines of avc.status, or None if it is not exactly what the recorder writes.
+
+    The same rules as avc_status_read() in n3_dvr.h, so the PC and the goggles never disagree about a recording.
+    """
+    raw = status.encode("utf-8", "surrogatepass") if isinstance(status, str) else status
+    if not raw.endswith(b"\n") or len(raw) >= _AVC_STATUS_MAX:
+        return None
+    if any((byte < 0x20 and byte != 0x0A) or byte == 0x7F for byte in raw):  # also NUL and CR
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    found: dict[str, str] = {}
+    for line in text[:-1].split("\n"):
+        key, equals, value = line.partition("=")
+        if not equals or key not in _AVC_KEYS or key in found:
+            return None
+        found[key] = value
+    if found.get("recording") not in ("0", "1") or not found.get("state"):
+        return None
+    if any(not re.fullmatch(r"[0-9]+", found.get(key, "0")) for key in ("dvr_frames", "segment")):
+        return None
+    return found
+
+
+def _clip_name(path: str) -> str:
+    """The clip's name in the dvr_file of a parsed avc.status, "" if there is none.
+
+    Match avc_clip_notice() in n3_dvr.h while preserving the full filename for the PC.
+    """
+    base = path.rpartition("/")[2]
+    return base if base not in (".", "..") and base.strip() else ""
 
 
 MENU_BINARIES = {
@@ -123,43 +196,115 @@ SD_CARD_CHECK = (
     '[ "$sd" != "$(stat -c %d /mnt/media_rw 2>/dev/null)" ]; }'
 )
 
-# Device-owned /vendor rw window (runs as su). It takes a mkdir lock tagged with
-# boot_id and pid, remounts rw, and remounts ro when the host writes "done", when
-# the deadline passes, or on INT/TERM. It ignores SIGHUP so an adb kill-server,
-# PC sleep or USB unplug cannot leave /vendor writable until the next reboot.
-_VENDOR_GUARD = r"""#!/system/bin/sh
-L=""" + VENDOR_TXN_LOCK + r"""
+# The lock of the /vendor window. Two apps may talk to the same goggles, so it names its owner: $T is a token
+# that each opening makes up anew. Only the caller that knows it may write to /vendor (_write_vendor) or close
+# the window, and nobody remounts /vendor without holding the lock. boot_id and pid are where older versions look.
+_VENDOR_LOCK_SH = r"""L=""" + VENDOR_TXN_LOCK + r"""
 B=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
-now=$(date +%s)
-if ! mkdir "$L" 2>/dev/null; then
+own() { o=; { read -r o < "$L/owner"; } 2>/dev/null; [ -n "$T" ] && [ "$o" = "$T" ]; }
+is_ro() {
+    while read -r dev at type opt rest; do
+        [ "$at" = /vendor ] && case ",$opt," in *,ro,*) return 0 ;; esac
+    done < /proc/mounts
+    return 1
+}
+take() {  # 1: there is a lock already, 2: it could not be written (/data full), or another guard moved it away
+    mkdir "$L" 2>/dev/null || return 1
+    { echo "$B" > "$L/boot_id"; echo "$$" > "$L/pid"; echo "$T" > "$L/owner"; } 2>/dev/null
+    own || return 2
+}
+held() {  # by a guard that still runs, or one that has not written its pid yet
     ob=$(cat "$L/boot_id" 2>/dev/null); op=$(cat "$L/pid" 2>/dev/null)
-    age=$(( now - $(stat -c %Y "$L" 2>/dev/null || echo 0) ))
-    if [ "$ob" = "$B" ] && [ -n "$op" ] && kill -0 "$op" 2>/dev/null; then echo BUSY; exit 3; fi
-    if [ "$ob" = "$B" ] && [ -z "$op" ] && [ "$age" -lt 30 ]; then echo BUSY; exit 3; fi
-    rm -rf "$L"
-    mkdir "$L" 2>/dev/null || { echo BUSY; exit 3; }
-fi
-echo "$B" > "$L/boot_id"
-echo "$$" > "$L/pid"
+    if [ -n "$op" ] && [ "$ob" = "$B" ]; then kill -0 "$op" 2>/dev/null; return; fi
+    [ -z "$ob" ] || [ "$ob" = "$B" ] || return 1
+    [ $(( $(date +%s) - $(stat -c %Y "$L" 2>/dev/null || echo 0) )) -lt 30 ]
+}
+"""
+
+# Device-owned /vendor rw window (runs as su; arguments: seconds, token). It takes the lock, remounts rw, and
+# remounts ro when the host writes its token to "done", when the deadline passes, when the lock is lost, or on
+# INT/TERM. It ignores SIGHUP so an adb kill-server, PC sleep or USB unplug cannot leave /vendor writable until
+# the next reboot. The braces make the shell read all of it first: another app may replace the file meanwhile.
+_VENDOR_GUARD = r"""#!/system/bin/sh
+{
+T=$2
+""" + _VENDOR_LOCK_SH + r"""
 close_ro() {
-    trap - EXIT INT TERM
-    i=0
-    while [ "$i" -lt 3 ]; do
+    trap '' INT TERM
+    trap - EXIT
+    while :; do
+        # Without the lock (somebody deleted it) take it back first. If another guard has it, that one closes.
+        # A folder without a pid is just being made or deleted: look again.
+        own || take
+        if [ $? = 1 ]; then
+            p=$(cat "$L/pid" 2>/dev/null)
+            if [ -z "$p" ]; then
+                [ ! -d "$L" ] || ! held || { sleep 1; continue; }
+            elif [ "$p" != $$ ] && kill -0 "$p" 2>/dev/null; then
+                return
+            fi
+        fi
+        is_ro && break
         mount -o remount,ro /vendor 2>/dev/null
-        grep ' /vendor ' /proc/mounts | grep -q ' ro[ ,]' && break
-        sleep 1; i=$((i + 1))
+        is_ro && break
+        sleep 1  # busy: a program still runs a deleted file, or a write is not done. Never leave it writable.
     done
-    rm -rf "$L"
+    [ "$(cat "$L/pid" 2>/dev/null)" != $$ ] || rm -rf "$L"
 }
 trap '' HUP
+[ -n "$T" ] || { echo FAIL no token; exit 1; }
+stale=
+if [ -d "$L" ]; then
+    held && { echo BUSY; exit 3; }
+    stale=1
+    mv "$L" "$L.$T" 2>/dev/null && rm -rf "$L.$T"
+fi
+take
+case $? in
+1) echo BUSY; exit 3 ;;
+2)
+    sleep 1
+    p=$(cat "$L/pid" 2>/dev/null)
+    if [ -d "$L" ] && { [ -z "$p" ] || [ "$p" = $$ ]; }; then rm -rf "$L"; echo FAIL no lock; exit 1; fi
+    echo BUSY; exit 3 ;;
+esac
+# Two guards can find the same stale lock, and the slower one then moves the new lock away. Let that happen first.
+[ -z "$stale" ] || sleep 1
+own || { echo BUSY; exit 3; }
 trap close_ro EXIT
 trap 'exit 1' INT TERM
 mount -o remount,rw /vendor || { echo FAIL; exit 1; }
-: > "$L/ready"
+echo "$T" > "$L/ready" || { echo FAIL; exit 1; }
 i=0
-while [ ! -e "$L/done" ] && [ "$i" -lt "${1:-""" + str(VENDOR_RW_MAX_SEC) + r"""}" ]; do sleep 1; i=$((i + 1)); done
+while own && [ "$i" -lt "${1:-""" + str(VENDOR_RW_MAX_SEC) + r"""}" ]; do
+    d=; { read -r d < "$L/done"; } 2>/dev/null
+    [ "$d" != "$T" ] || break
+    sleep 1; i=$((i + 1))
+done
 exit 0
+}
 """
+
+# The host's half: ask the own guard to close and wait for it. If it is gone or can't, remount here, but only with
+# the lock. CLOSED: /vendor is ro, or writable only for the window of another caller.
+_VENDOR_CLOSE = _VENDOR_LOCK_SH + r"""
+own && echo "$T" > "$L/done"
+i=0; while own && [ $i -lt 40 ]; do usleep 100000 2>/dev/null || sleep 1; i=$((i + 1)); done
+i=0
+while [ $i -lt 3 ] && ! is_ro; do
+    own || take || { [ $? != 2 ] || rm -rf "$L"; break; }
+    mount -o remount,ro /vendor
+    is_ro || sleep 1
+    i=$((i + 1))
+done
+# Read-only counts once the guard has gone too: it may still wait for its own "rw".
+alive() { p=; { read -r p < "$L/pid"; } 2>/dev/null; [ -n "$p" ] && [ "$p" != $$ ] && kill -0 "$p" 2>/dev/null; }
+i=0; while own && alive && [ $i -lt 20 ]; do usleep 100000 2>/dev/null || sleep 1; i=$((i + 1)); done
+if own; then
+    if is_ro && ! alive; then rm -rf "$L"; echo CLOSED; else echo OPEN; fi
+elif is_ro || { [ -d "$L" ] && held; }; then echo CLOSED
+else echo OPEN; fi
+true"""
 
 
 def _menu_transaction(remove: bool = False) -> str:
@@ -270,6 +415,7 @@ class AnalogController:
         self.cfg = cfg
         self.dev = DeviceController(cfg, on_log=on_log)
         self.on_log = on_log or (lambda _m: None)
+        self._vendor_token = ""  # of the /vendor window this app opened last
 
     def _has_adb(self) -> bool:
         try:
@@ -415,70 +561,110 @@ class AnalogController:
         return any(" ro," in line or "(ro," in line or " ro " in line for line in out.splitlines())
 
     def _open_vendor_window(self) -> tuple[bool, str]:
-        """Start the device-side guard that owns the /vendor rw window and wait until rw."""
+        """Start the device-side guard that owns the /vendor rw window and wait until rw.
+
+        False means that nothing of ours is open: a window that may have opened all the same is closed here.
+        """
         ok, msg = self.dev.ensure_scratch()
         if not ok:
             return False, msg
+        token = uuid.uuid4().hex[:16]
+        new, log = f"{DEVICE_SCRATCH}/vendor_guard.{token}", f"{DEVICE_SCRATCH}/vendor_txn.{token}.log"
+        # Renamed into place: another app may be starting its guard from this file right now.
         stage = self.dev.shell(
-            f"cat > {VENDOR_GUARD_SCRIPT} << 'EOF'\n{_VENDOR_GUARD}EOF\nchmod 700 {VENDOR_GUARD_SCRIPT}"
+            f"cat > {new} << 'EOF'\n{_VENDOR_GUARD}EOF\nchmod 700 {new} && mv -f {new} {VENDOR_GUARD_SCRIPT}"
         )
         if stage.returncode:
             return False, "Failed staging the /vendor guard."
-        log = "/data/local/tmp/odji/vendor_txn.log"
-        r = self.dev.shell(
-            f"rm -f {log}; "
-            f"nohup /system/bin/sh {VENDOR_GUARD_SCRIPT} {VENDOR_RW_MAX_SEC} </dev/null >{log} 2>&1 & "
-            "i=0; while [ $i -lt 50 ]; do "
-            f"[ -e {VENDOR_TXN_LOCK}/ready ] && {{ echo VENDOR_RW_READY; exit 0; }}; "
-            f"grep -q -e BUSY -e FAIL {log} 2>/dev/null && {{ cat {log}; exit 1; }}; "
-            "usleep 100000 2>/dev/null || sleep 1; i=$((i + 1)); done; echo TIMEOUT; exit 1",
-            timeout=20.0,
-        )
+        self._vendor_token = token
+        try:
+            r = self.dev.shell(
+                f"nohup /system/bin/sh {VENDOR_GUARD_SCRIPT} {VENDOR_RW_MAX_SEC} {token} </dev/null >{log} 2>&1 & g=$!; "
+                f"end() {{ cat {log}; mv -f {log} {DEVICE_SCRATCH}/vendor_txn.log; }}; "
+                "i=0; while [ $i -lt 50 ]; do "
+                f"r=; {{ read -r r < {VENDOR_TXN_LOCK}/ready; }} 2>/dev/null; "
+                f'[ "$r" = {token} ] && {{ end; echo VENDOR_RW_READY; exit 0; }}; '
+                f"grep -q -E 'BUSY|FAIL' {log} 2>/dev/null && {{ end; exit 1; }}; "
+                "usleep 100000 2>/dev/null || sleep 1; i=$((i + 1)); done; kill $g 2>/dev/null; end; echo TIMEOUT; exit 1",
+                timeout=20.0,
+            )
+        except BaseException:
+            self._close_vendor_window()
+            raise
         if r.returncode == 0 and "VENDOR_RW_READY" in (r.stdout or ""):
             return True, ""
         why = (r.stdout or r.stderr or "").strip()
-        if "BUSY" in why:
+        if "BUSY" in why.split():
             return False, "Another /vendor transaction is still active on the goggles."
-        return False, f"Failed remounting /vendor read-write ({why or 'no answer'})."
+        msg = f"Failed remounting /vendor read-write ({why or 'no answer'})."
+        if not self._close_vendor_window():
+            msg += " Could not verify /vendor read-only."
+        return False, msg
+
+    def _write_vendor(self, command: str) -> tuple[int, str]:
+        """Run ``command`` in dji_services, once, and only while our own window is open. Returns its exit code.
+
+        The check is on the goggles, right before the write: this PC may have slept past the deadline, and the
+        window that is open now may be another app's. DJI's service gives no exit code back and can run a command
+        twice, so the first run claims the window with mkdir and leaves its code in the lock. One write per window.
+        """
+        token = self._vendor_token
+        rc, err = self.dev.run_in_dji_services(
+            f'cd {VENDOR_TXN_LOCK}&&read r<ready&&[ "$r" = {token} ]&&mkdir run&&{{ {command};echo $?>rc;}}'
+        )
+        if rc:
+            return rc, err
+        r = self.dev.shell(
+            f"cd {VENDOR_TXN_LOCK} 2>/dev/null || exit 0; i=0; "
+            "while [ ! -s rc ] && [ -d run ] && [ $i -lt 100 ]; do usleep 100000 2>/dev/null || sleep 1; i=$((i + 1)); done; "
+            "cat owner rc 2>/dev/null; rm -f rc",
+            timeout=30.0,
+        )
+        answer = (r.stdout or "").split()
+        if len(answer) != 2 or answer[0] != token or not answer[1].isdigit():
+            return 1, "the goggles did not confirm the change; the /vendor window may have been closed before it"
+        return int(answer[1]), ""
 
     def _close_vendor_window(self) -> bool:
-        """Tell the device guard to remount ro, then verify; fall back to a direct remount."""
-        try:
-            self.dev.shell(
-                f"[ -d {VENDOR_TXN_LOCK} ] && : > {VENDOR_TXN_LOCK}/done; "
-                f"i=0; while [ -d {VENDOR_TXN_LOCK} ] && [ $i -lt 40 ]; do usleep 100000 2>/dev/null || sleep 1; "
-                "i=$((i + 1)); done; true",
-                timeout=15.0,
-            )
-        except Exception:
-            pass
+        """End our own window. True if /vendor is read-only again, or writable only for another app's window."""
         for _ in range(3):
             try:
-                if self._vendor_is_ro():
-                    return True
-                self.dev.shell("mount -o remount,ro /vendor")
+                out = self.dev.shell(f"T={self._vendor_token}\n{_VENDOR_CLOSE}", timeout=20.0).stdout or ""
             except Exception:
                 continue
-        try:
-            return self._vendor_is_ro()
-        except Exception:
-            return False
+            if "CLOSED" in out:
+                return True
+            if "OPEN" in out:
+                return False
+        return False
+
+    def _vendor_lock_there(self) -> bool:
+        return "LOCK" in (self.dev.shell(f"[ -d {VENDOR_TXN_LOCK} ] && echo LOCK").stdout or "")
+
+    def _heal_vendor_window(self) -> bool:
+        """True if /vendor is read-only. One that a killed guard left writable, with its lock, is closed first."""
+        if self._vendor_is_ro():
+            return True
+        if not self._vendor_lock_there():
+            return False  # somebody else's doing, not a window of the app
+        return self._open_vendor_window()[0] and self._close_vendor_window() and self._vendor_is_ro()
 
     def _menu_phase(self, phase: str) -> tuple[bool, str]:
         if phase not in ("apply", "finish", "rollback") or not self._vendor_is_ro():
             return False, "Unsafe transaction phase or /vendor not read-only."
-        ok, detail = False, ""
+        ok = opened = False
+        detail = ""
         try:
             opened, detail = self._open_vendor_window()
             if opened:
-                rc, error = self.dev.run_in_dji_services(f"/system/bin/sh {MENU_COMMIT_SCRIPT} {phase}")
+                rc, error = self._write_vendor(f"/system/bin/sh {MENU_COMMIT_SCRIPT} {phase}")
                 ok = rc == 0
                 if not ok:
                     detail = f"Transactional /vendor menu commit failed ({phase}, rc={rc}): {error}"
         except Exception as exc:
             detail = f"Menu {phase} interrupted: {exc}"
         finally:
-            if not self._close_vendor_window():
+            if opened and not self._close_vendor_window():
                 ok = False
                 detail += " Could not verify /vendor read-only."
         return ok, detail
@@ -535,7 +721,7 @@ class AnalogController:
         ok, msg = self._ensure_adb()
         if not ok:
             return False, msg
-        if not self._vendor_is_ro():
+        if not self._heal_vendor_window():
             return False, "/vendor is not mounted read-only."
         try:
             ok, msg = self._recover_menu_transaction()
@@ -544,7 +730,7 @@ class AnalogController:
         return ok, msg or "No interrupted menu transaction found."
 
     def menu_preflight(self, remove: bool = False, *, check_backup: bool = True) -> tuple[bool, str]:
-        """Everything that must be true before a menu install or removal. Changes nothing."""
+        """Everything that must be true before a menu install or removal. Changes no file on /vendor."""
         compat = check_device_compatibility(self.dev, allow_unknown_firmware=False)
         if not compat.ok:
             return False, compat.reason
@@ -557,7 +743,7 @@ class AnalogController:
         st = self.dev.query_status()
         if st.battery_percent is None or st.battery_percent < 40:
             return False, "Menu changes require a verified charge of at least 40%."
-        if not self._vendor_is_ro():
+        if not self._heal_vendor_window():
             return False, "/vendor is not mounted read-only."
         if not self.is_idle():
             return False, "Stop Analog and recording before changing the menu."
@@ -775,6 +961,7 @@ class AnalogController:
             return False, f"Failed stopping Analog / restoring stock UI before uninstall: {stop_msg}"
         r = self.dev.shell(
             f"rm -rf {DEVICE_ANALOG_HOME} {_bundle.PREV_DIR} {_bundle.STAGE_DIR} /data/dji/on_boot.sh "
+            "/data/dji/brightdji_startup_sound.sh /data/dji/brightdji_startup.wav /data/dji/brightdji_startup.conf /data/dji/bright_boot_logo.jpg /data/dji/bright_idle_logo.jpg /data/dji/bright_custom_bg.jpg "
             "/data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl "
             "/data/local/tmp/odji/s2_* /data/local/tmp/odji/n3_analog_disp "
             "/data/local/tmp/odji/analog.* /data/local/tmp/odji/sdr-shm.bin"
@@ -813,13 +1000,20 @@ class AnalogController:
             + " ".join(f"/vendor/{n}" for n in MENU_FILES.values() if n != "mod_n3_menu.so")
             + ' /vendor/.odji_stage_* /vendor/.odji_prev_* /vendor/.odji_absent_*; do [ ! -e "$f" ] || echo ODJI_V=1; done; '
             "[ -e /vendor/mod_pc_display_exp.so ] && echo EXP=1 || echo EXP=0; "
-            "([ -d /data/dji/analog ] || [ -f /data/dji/on_boot.sh ] || [ -f /data/dji/.n3_menu_commit.sh ] "
+            "([ -d /data/dji/analog ] || [ -f /data/dji/on_boot.sh ] || [ -f /data/dji/brightdji_startup_sound.sh ] "
+            "|| [ -f /data/dji/brightdji_startup.wav ] || [ -f /data/dji/brightdji_startup.conf ] "
+            "|| [ -f /data/dji/bright_boot_logo.jpg ] || [ -f /data/dji/bright_idle_logo.jpg ] "
+            "|| [ -f /data/dji/bright_custom_bg.jpg ] || [ -f /data/dji/.n3_menu_commit.sh ] "
             "|| [ -f /data/dji/.n3_menu_stage ] || [ -f /data/dji/glasses_menu.log ] "
+            f"|| [ -e {MENU_VERIFIED_MARK} ] || [ -e {VENDOR_GUARD_SCRIPT} ] || [ -e {PERSIST_RECORD} ] "
             f"|| [ -e {_bundle.PREV_DIR} ] || [ -e {_bundle.STAGE_DIR} ]) && echo BUNDLE=1 || echo BUNDLE=0; "
-            "([ -d /data/local/tmp/odji ] || [ -e /data/local/tmp/die_probe ] || [ -e /data/local/tmp/s2_usb3_ctl ] "
-            "|| [ -e /data/local/tmp/run_pcd_exp.sh ] "
+            "([ -e /data/local/tmp/die_probe ] || [ -e /data/local/tmp/s2_usb3_ctl ] "
+            "|| [ -e /data/local/tmp/run_pcd_exp.sh ] || [ -e /data/local/tmp/ui.out ] || [ -e /data/local/tmp/v0.log ] "
             "|| ls /data/local/tmp/sdr-* /data/local/tmp/s2_* /data/local/tmp/n3_* /data/local/tmp/pc-display* >/dev/null 2>&1) "
-            "&& echo SCRATCH=1 || echo SCRATCH=0",
+            "&& echo SCRATCH=1 || echo SCRATCH=0; "
+            f"if [ -n \"$(ls -A {DVR_FOLDER} 2>/dev/null)\" ]; then echo CLIPS=1; "
+            f"[ -z \"$(ls -A {DEVICE_SCRATCH} | grep -vx dvr)\" ] || echo SCRATCH=1; "
+            f"else [ ! -e {DEVICE_SCRATCH} ] || echo SCRATCH=1; fi",
             timeout=12.0,
         )
         if probe.returncode != 0:
@@ -834,11 +1028,20 @@ class AnalogController:
         has_exp = "EXP=1" in out
         has_bundle = "BUNDLE=1" in out
         has_scratch = "SCRATCH=1" in out
+        kept = f"\n\nYour recordings in {DVR_FOLDER} are still there." if "CLIPS=1" in out else ""
         has_persist, persist_detail = self.dev.check_persistent_root()
         if persist_detail.startswith(PERSIST_UNKNOWN):
             return False, (
                 "Nothing was removed, because the app couldn't ask the goggles about Persistent Root. "
                 f"Check the USB driver on the Device page, then try again. ({persist_detail})"
+            )
+
+        # The lock is in the folder that goes at the end. A window that is open needs it, and so does one that a
+        # killed guard left open.
+        if self._vendor_lock_there() and not self._heal_vendor_window():
+            return False, (
+                "Nothing was removed. Another app is changing /vendor on the goggles right now. "
+                "Try again in 3 minutes; if that doesn't help, restart the goggles."
             )
 
         removed: list[str] = []
@@ -886,12 +1089,11 @@ class AnalogController:
             self._stop_glasses_clean()
             opened_e, why_e = self._open_vendor_window()
             if not opened_e:
-                self._close_vendor_window()
                 errors.append(f"Remove legacy OMX mod: {why_e}")
             else:
                 rc_e, err_e = 1, "interrupted"
                 try:
-                    rc_e, err_e = self.dev.run_in_dji_services("rm -f /vendor/mod_pc_display_exp.so && sync")
+                    rc_e, err_e = self._write_vendor("rm -f /vendor/mod_pc_display_exp.so && sync")
                 finally:
                     self._close_vendor_window()
                 still_exp = self.dev.shell("[ -e /vendor/mod_pc_display_exp.so ] && echo EXISTS || echo GONE").stdout
@@ -908,6 +1110,11 @@ class AnalogController:
                 removed.append("Persistent Root (/cache/upgrade_test/)")
             else:
                 errors.append(f"Remove Persistent Root: {msg_p}")
+        else:
+            # Its files can stay behind after it has switched itself off.
+            ok_p, msg_p = self.dev.clear_persistent_root_leftovers()
+            if not ok_p:
+                errors.append(f"Remove what is left of Persistent Root: {msg_p}")
 
         if has_bundle or has_scratch or has_persist or has_menu or has_exp or has_sup:
             self.on_log("Removing /data/dji/analog/, /data/dji/on_boot.sh, and scratch files...")
@@ -915,13 +1122,15 @@ class AnalogController:
                 "pkill -f '[n]3_menu_supervisor.sh' 2>/dev/null || true; "
                 "pkill -f '[n]3_video0_rx' 2>/dev/null || true; "
                 f"rm -rf {DEVICE_ANALOG_HOME} /data/dji/on_boot.sh /data/dji/glasses_menu.log "
+                "/data/dji/brightdji_startup_sound.sh /data/dji/brightdji_startup.wav /data/dji/brightdji_startup.conf /data/dji/bright_boot_logo.jpg /data/dji/bright_idle_logo.jpg /data/dji/bright_custom_bg.jpg "
                 "/data/dji/.n3_menu_stage /data/dji/.n3_menu_commit.sh "
-                f"{MENU_VERIFIED_MARK} {VENDOR_GUARD_SCRIPT} {_bundle.PREV_DIR} {_bundle.STAGE_DIR} "
+                f"{MENU_VERIFIED_MARK} {VENDOR_GUARD_SCRIPT} {PERSIST_RECORD} {_bundle.PREV_DIR} {_bundle.STAGE_DIR} "
                 "/data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl "
                 "/data/local/tmp/run_pcd_exp.sh /data/local/tmp/pc-display* /data/local/tmp/ui.out "
                 "/data/local/tmp/v0.log /data/local/tmp/sdr-* /data/local/tmp/s2_* /data/local/tmp/n3_* || exit 1; "
                 "[ ! -L /data/local/tmp/odji ] || exit 1; "
                 "[ -d /data/local/tmp/odji ] || exit 0; cd /data/local/tmp/odji || exit 1; "
+                "rmdir dvr 2>/dev/null; "  # only goes when it is empty
                 'for f in ./* ./.[!.]* ./..?*; do [ "$f" = ./dvr ] || rm -rf "$f" || exit 1; done; '
                 "cd .. && { rmdir odji 2>/dev/null || test -d odji/dvr; }",
                 timeout=15.0,
@@ -948,7 +1157,7 @@ class AnalogController:
         if not removed:
             return (
                 True,
-                "Your goggles are already 100% stock — no OpenN3Display files were found.\n\n"
+                f"Your goggles are already 100% stock — no OpenN3Display files were found.{kept}\n\n"
                 "You can safely disconnect USB and reboot your goggles to clear the temporary ADB session.",
             )
 
@@ -956,7 +1165,7 @@ class AnalogController:
         self.on_log("Uninstall Everything complete — goggles restored to 100% stock.")
         return (
             True,
-            f"Successfully removed all OpenN3Display components:\n\n{items_txt}\n\n"
+            f"Successfully removed all OpenN3Display components:\n\n{items_txt}{kept}\n\n"
             "Next step: Disconnect USB and reboot your goggles to complete restoration to 100% stock.",
         )
 
@@ -1016,8 +1225,8 @@ class AnalogController:
             "&& echo BOOTMENU=1 || echo BOOTMENU=0; "
             f"{ANALOG_LIVE_CHECK} && echo DISP=1 || echo DISP=0; "
             f"({DEVICE_ANALOG_HOME}/s2_usb3_ctl ping >/dev/null 2>&1 || /data/local/tmp/s2_usb3_ctl ping >/dev/null 2>&1) "
-            "&& echo HOOK=1 || echo HOOK=0; "
-            "cat /data/local/tmp/odji/avc.status /data/local/tmp/odji/analog.status 2>/dev/null",
+            f"&& echo HOOK=1 || echo HOOK=0; {_SHOW_AVC_STATUS}; "
+            "cat /data/local/tmp/odji/analog.status 2>/dev/null",
             timeout=6.0,
         )
         out = r.stdout or ""
@@ -1043,8 +1252,8 @@ class AnalogController:
             r = self.dev.shell(
                 f"{ANALOG_LIVE_CHECK} && echo DISP=1; "
                 # Not init's service state: it says "stopped" while the UI with the Analog menu runs.
-                "[ \"$(grep -c 0x1c00 /proc/net/unix)\" != 0 ] && echo UI=1; "
-                "cat /data/local/tmp/odji/avc.status /data/local/tmp/odji/analog.status 2>/dev/null; true",
+                f"[ \"$(grep -c 0x1c00 /proc/net/unix)\" != 0 ] && echo UI=1; {_SHOW_AVC_STATUS}; "
+                "cat /data/local/tmp/odji/analog.status 2>/dev/null; true",
                 timeout=5.0,
             )
         except (OSError, subprocess.SubprocessError):
@@ -1058,7 +1267,28 @@ class AnalogController:
     @staticmethod
     def _parse_live(out: str, running: bool) -> dict[str, object]:
         """Channel, signal and recording from the status files. They outlive a session."""
-        res: dict[str, object] = {}
+        out, avc_raw = _split_status(out)
+        res: dict[str, object] = {"recording": False}
+        used_avc = False
+        if avc_raw is not None:
+            if avc_raw:  # avc.status existed: judge it strictly (damaged -> not recording)
+                used_avc = True
+                status = _parse_avc_status(avc_raw) or {}
+                res["recording"] = running and status.get("recording") == "1"
+                if "dvr_frames" in status:
+                    res["dvr_frames"] = int(status["dvr_frames"])
+                if status.get("dvr_file"):
+                    res["dvr_file"] = status["dvr_file"]
+        elif re.search(r"^state=", out, re.M):
+            # Unmarked avc.status output containing state=: enforce strict validation.
+            used_avc = True
+            text = "".join(re.findall(rf"^(?:{'|'.join(_AVC_KEYS)})=.*\n?", out, re.M))
+            status = _parse_avc_status(text) or {}
+            res["recording"] = running and status.get("recording") == "1"
+            if "dvr_frames" in status:
+                res["dvr_frames"] = int(status["dvr_frames"])
+            if status.get("dvr_file"):
+                res["dvr_file"] = status["dvr_file"]
         m_f = re.search(r"freq[=:]\s*(\d{4})", out)
         if m_f:
             res["freq_mhz"] = int(m_f.group(1))
@@ -1071,15 +1301,17 @@ class AnalogController:
         m_r = re.search(r"(?:rssi|signal_db)[=:]\s*(-?\d+)", out)
         if m_r:
             res["rssi_db"] = int(m_r.group(1))
-        m_rec = re.search(r"^recording=([01])\b", out, re.M)
-        if m_rec:
-            res["recording"] = running and m_rec.group(1) == "1"
-        m_df = re.search(r"^dvr_frames=(\d+)\b", out, re.M)
-        if m_df:
-            res["dvr_frames"] = int(m_df.group(1))
-        m_dp = re.search(r"^dvr_file=(/\S+)", out, re.M)
-        if m_dp:
-            res["dvr_file"] = m_dp.group(1)
+        if not used_avc:
+            # No avc.status (e.g. AVI daemon recording in analog.status or legacy status output)
+            m_rec = re.search(r"^recording=([01])\b", out, re.M)
+            if m_rec:
+                res["recording"] = running and m_rec.group(1) == "1"
+            m_df = re.search(r"^dvr_frames=(\d+)\b", out, re.M)
+            if m_df:
+                res["dvr_frames"] = int(m_df.group(1))
+            m_dp = re.search(r"^dvr_file=(/\S+)", out, re.M)
+            if m_dp:
+                res["dvr_file"] = m_dp.group(1)
         return res
 
     def start_analog(self, band: str = "R", ch: int = 5) -> tuple[bool, str]:
@@ -1235,6 +1467,12 @@ class AnalogController:
                 else "grep -q '^recording=1' avc.status analog.status 2>/dev/null || "
                 f"{SD_CARD_CHECK} || {{ echo NO_SD_CARD; exit 0; }}; "
             )
+            # avc.status keeps the last recording's result: say so when there is none to stop now.
+            + (
+                "" if act == "start"
+                else "[ -f avc.request ] || grep -q -E '^recording=1|^state=starting' avc.status analog.status 2>/dev/null "
+                "|| echo IDLE=1; "
+            )
             + f"if grep -q dvr.request {DEVICE_LAUNCHER}; then "
             f"echo '{act} {preset}' > dvr.request.tmp && mv dvr.request.tmp dvr.request || exit 1; "
             "i=0; while [ -e dvr.request ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i+1)); done; "
@@ -1246,28 +1484,82 @@ class AnalogController:
                 "while ! grep -q '^recording=1' avc.status analog.status 2>/dev/null "
                 "&& [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; "
                 if act == "start"
-                else "while [ ! -f avc.request ] && grep -q '^recording=1' avc.status 2>/dev/null "
-                "&& [ $i -lt 25 ]; do sleep 0.1; i=$((i+1)); done; "
+                else "while [ ! -f avc.request ] "
+                "&& grep -q -E '^recording=1|^state=starting' avc.status analog.status 2>/dev/null "
+                "&& [ $i -lt 64 ]; do sleep 0.1; i=$((i+1)); done; "
             )
-            +
-            "if [ -f avc.status ]; then cat avc.status; else cat analog.status; fi",
-            timeout=9.0,
+            + _show_avc_status("avc.status")
+            + "; if [ ! -f avc.status ] && [ -f analog.status ]; then cat analog.status; fi"
+            + ("; [ ! -f avc.request ] || echo WANTED=1" if act == "toggle" else ""),  # it still starts
+            timeout=20.0 if act == "start" else 13.0,
         )
         if r.returncode:
             return False, "DVR control failed or the renderer did not acknowledge the request."
-        out = r.stdout or ""
-        if "NO_DAEMON" in out:
+        around, avc_raw = _split_status(r.stdout or "")
+        answers = around.split("\n")
+        if "NO_DAEMON" in answers:
             return False, "Analog mode is not running. Start Analog first before recording."
-        if "NO_SD_CARD" in out:
+        if "NO_SD_CARD" in answers:
             return False, "No SD card in the goggles. Put one in to record."
-        rec = re.search(r"^recording=([01])\b", out, re.M)
-        fpath = re.search(r"^dvr_file=(/\S+)", out, re.M)
-        frames = re.search(r"^dvr_frames=(\d+)\b", out, re.M)
+        was_idle = "IDLE=1" in answers
+        starting = "WANTED=1" in answers
+        unconfirmed = "DVR state not confirmed. Check available storage and the renderer log."
+
+        # Determine whether we are reading strict MP4 avc.status or legacy/AVI analog.status
+        strict_avc = False
+        status: dict[str, str] = {}
+        if avc_raw is not None:
+            if avc_raw:
+                strict_avc = True
+                status = _parse_avc_status(avc_raw) or {}
+        else:
+            cleaned = re.sub(r"^(?:IDLE|WANTED)=1\n", "", around, flags=re.M)
+            if re.search(r"^state=", cleaned, re.M):
+                strict_avc = True
+                status = _parse_avc_status(cleaned) or {}
+
+        if strict_avc:
+            is_rec = status.get("recording") == "1"
+            state = status.get("state", "")
+            clip = status.get("dvr_file", "")
+            nfr = status.get("dvr_frames", "0")
+            if act == "stop" and was_idle and not is_rec:
+                ok, msg = True, "No recording was running."
+            elif is_rec and (act == "start" or (act == "toggle" and was_idle)):
+                ok, msg = True, f"DVR recording active ({clip or 'opening clip...'}, frames={nfr})"
+            elif act == "toggle" and starting:
+                ok, msg = True, "Recording is starting."
+            elif state.startswith("error:"):
+                reason = state.removeprefix("error:").strip() or "unknown"
+                ok, msg = False, f"Recording ended with an error: {reason}."
+            elif act == "start" or (act == "toggle" and was_idle):
+                ok, msg = False, unconfirmed
+            elif is_rec:
+                ok, msg = False, "The recording has not ended yet, so the save is unconfirmed. Check the goggles."
+            # "Saved" is only what the recorder itself said last. A file name alone proves nothing: it is also in the
+            # status that a recorder leaves behind when it dies or when /data is full.
+            elif state == "saved" and _clip_name(clip):
+                ok, msg = True, f"Recording stopped and saved: {clip}"
+            elif state == "stopped":
+                ok, msg = True, "Recording stopped (no clip saved)."
+            else:
+                ok, msg = False, "Recording stopped (save unconfirmed)."
+            self.on_log(msg)
+            return ok, msg
+
+        # AVI (daemon analog.status) or unmarked legacy test output (no state= line)
+        rec = re.search(r"^recording=([01])\b", around, re.M)
+        fpath = re.search(r"^dvr_file=(/\S+)", around, re.M)
+        frames = re.search(r"^dvr_frames=(\d+)\b", around, re.M)
         is_rec = bool(rec and rec.group(1) == "1")
         clip = fpath.group(1) if fpath else ""
         nfr = frames.group(1) if frames else "0"
+        if act == "stop" and was_idle and not is_rec:
+            msg = "No recording was running."
+            self.on_log(msg)
+            return True, msg
         if not rec or (act == "start" and not is_rec) or (act == "stop" and is_rec):
-            return False, "DVR state not confirmed. Check available storage and the renderer log."
+            return False, unconfirmed
         if is_rec:
             msg = f"DVR recording active ({clip or 'opening clip...'}, frames={nfr})"
         else:

@@ -41,8 +41,10 @@ static int fast_fault, fast_active;
 #include "video_lock.h"
 #include "n3_agc_step.h"
 #include "n3_rt_budget.h"
+#include "n3_rt_sig.h"        /* signal 37 of the kernel's real-time monitor */
 #include "n3_log_ring.h"
 #include "n3_freeze.h"
+#include "n3_field_clock.h"
 #include "n3_lat_stats.h"   /* n3_lat_capture_us: slot.ts_us = field arrival (renderer lat_us=) */
 #include "sdr_shm3.h"
 #include "analg3n_version.h"
@@ -67,6 +69,7 @@ static int fast_fault, fast_active;
 #define SYS_futex         98
 #define SYS_nanosleep     101
 #define SYS_clock_gettime 113
+#define SYS_rt_sigaction  134
 #define SYS_setpriority   140
 #define SYS_sched_setscheduler 119
 #define SYS_sched_getscheduler 120
@@ -266,15 +269,22 @@ static inline s64 sc6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5)
 static s64 sys_open(const char *p, int f, int m) { return sc6(SYS_openat, (u64)AT_FDCWD, (u64)p, (u64)f, (u64)m, 0, 0); }
 static s64 sys_close(int fd) { return sc6(SYS_close, (u64)fd, 0, 0, 0, 0, 0); }
 static s64 sys_lseek(int fd, s64 off, int whence) { return sc6(SYS_lseek, (u64)fd, (u64)off, (u64)whence, 0, 0, 0); }
-static s64 sys_read(int fd, void *b, size_t n) { return sc6(SYS_read, (u64)fd, (u64)b, (u64)n, 0, 0, 0); }
+/* Reads, writes and sleeps go on after a signal of the kernel's monitor (n3_rt_sig.h). */
+static s64 sys_read(int fd, void *b, size_t n) { return N3_RETRY_EINTR(sc6(SYS_read, (u64)fd, (u64)b, (u64)n, 0, 0, 0)); }
 #include "sdr_command_reader.h"
-static s64 sys_write(int fd, const void *b, size_t n) { return sc6(SYS_write, (u64)fd, (u64)b, (u64)n, 0, 0, 0); }
+static s64 sys_write(int fd, const void *b, size_t n) { return N3_RETRY_EINTR(sc6(SYS_write, (u64)fd, (u64)b, (u64)n, 0, 0, 0)); }
 static s64 sys_ioctl(int fd, u64 req, void *a) { return sc6(SYS_ioctl, (u64)fd, req, (u64)a, 0, 0, 0); }
 static s64 sys_getdents64(int fd, void *b, size_t n) { return sc6(SYS_getdents64, (u64)fd, (u64)b, (u64)n, 0, 0, 0); }
 static s64 sys_rename(const char *o, const char *n) { return sc6(SYS_renameat, (u64)AT_FDCWD, (u64)o, (u64)AT_FDCWD, (u64)n, 0, 0); }
 static s64 sys_unlink(const char *p) { return sc6(SYS_unlinkat, (u64)AT_FDCWD, (u64)p, 0, 0, 0, 0); }
 static s64 sys_mkdir(const char *p, int m) { return sc6(SYS_mkdirat, (u64)AT_FDCWD, (u64)p, (u64)m, 0, 0, 0); }
 static s64 sys_ftruncate(int fd, u64 len) { return sc6(SYS_ftruncate, (u64)fd, len, 0, 0, 0, 0); }
+/* The next finished URB; waits for it. A signal ends the wait without one (n3_rt_sig.h). */
+static s64 sys_reap_urb(int fd, void *urb) { return N3_RETRY_EINTR(sys_ioctl(fd, USBDEVFS_REAPURB, urb)); }
+static long long set_rt_action(int sig, const n3_k_sigaction *act)
+{
+    return sc6(SYS_rt_sigaction, (u64)sig, (u64)act, 0, N3_SIGSET_SIZE, 0, 0);
+}
 static void *sys_mmap(void *addr, size_t len, int prot, int flags, int fd, u64 off)
 {
     s64 r = sc6(SYS_mmap, (u64)addr, (u64)len, (u64)prot, (u64)flags, (u64)fd, off);
@@ -287,7 +297,7 @@ static void sleep_ms(u32 ms)
     struct timespec ts;
     ts.tv_sec  = (s64)(ms / 1000u);
     ts.tv_nsec = (s64)((ms % 1000u) * 1000000u);
-    sc6(SYS_nanosleep, (u64)&ts, 0, 0, 0, 0, 0);
+    (void)N3_RETRY_EINTR(sc6(SYS_nanosleep, (u64)&ts, (u64)&ts, 0, 0, 0, 0)); /* ts: what is left */
 }
 
 static u64 now_us(void)
@@ -383,6 +393,7 @@ static u64 thread_cpu_us(void)
 /* Once per loop of a FIFO decoder thread: normal scheduling (at its nice value) while it is over its
  * real-time budget. See sdr/n3_rt_budget.h. */
 static volatile u32 g_rt_drops = 0u;
+static u64 g_usb_cpu_us;               /* the USB thread's, which has no budget: [perf] usb%= */
 static void rt_check(n3_rt_budget *b, int prio)
 {
     const u64 t = now_us();
@@ -632,6 +643,8 @@ static void close_sparrow2_bulk10(int fd)
     sys_close(fd);
 }
 
+/* Not repeated on -EINTR: this kernel waits uninterruptibly here, and a command sent twice would put the protocol
+ * one reply out of step. */
 static s64 bulk_xfer(int fd, u32 ep, void *buf, u32 len, u32 timeout_ms)
 {
     struct usbdevfs_bulktransfer bt = { ep, len, timeout_ms, 0, buf };
@@ -717,7 +730,7 @@ static int bulk_read_exact(int fd, u8 *dst, u32 total, u32 timeout_ms)
                 for (u32 i = 0u; i < ASYNC_URB_N; i++) sys_ioctl(fd, USBDEVFS_DISCARDURB, &g_async_urbs[i]);
                 while (queued > 0u) {
                     struct usbdevfs_urb *reaped = NULL;
-                    if (sys_ioctl(fd, USBDEVFS_REAPURB, &reaped) < 0) break;
+                    if (sys_reap_urb(fd, &reaped) < 0) break;
                     if (spec_urb_reaped(reaped)) continue;
                     queued--;
                 }
@@ -1349,10 +1362,10 @@ static volatile u32 g_tail_overlap = 1u;
 /* Bench opt-ins, read once at start (no analog.cmd command: they change thread placement or the strip grid).
  * exp_strips8: 8 decoder strips per field instead of 4 (CVBS_STRIPS). Not byte-identical to 4 strips (the H grid is
  * refitted per strip, sdr/cvbs/test_cvbs.c test_strips) and not live-benched since the parfor fix (§40.2).
- * exp_dec_cores12: decode thread + parfor helpers on Cores 1-2 (N3_DEC_CPUS_CORES12) instead of 0-2; parfor then
- * splits in two, never three (§11.5, §40.1). */
+ * dec_cores012: decode thread + parfor helpers on Cores 0-2 (N3_DEC_CPUS_CORES012) instead of Cores 1-2; parfor then
+ * splits in three. Only for comparisons: it puts Core 0 near the kernel's real-time limit (n3_parfor_plan.h). */
 #define PATH_EXP_STRIPS8       ODJI_DIR "/exp_strips8"
-#define PATH_EXP_DEC_CORES12   ODJI_DIR "/exp_dec_cores12"
+#define PATH_DEC_CORES012      ODJI_DIR "/dec_cores012"
 static int g_strips8       = 0;
 static u32 g_dec_cpus      = N3_DEC_CPUS_DEFAULT;   /* CPU mask of the decode thread and the parfor helpers */
 /* L2 epoch pipelining on the sync N3 path: on by default (section 36, m7lag_us 1250-2000 -> 250-1000). Off for
@@ -2527,6 +2540,28 @@ static void log_mem_line(void)
     g_log_max_us = 0ULL;
 }
 
+/* The monitor's signals and what the USB thread takes of Core 0's 950 ms: a short [perf] line of its own, with the
+ * first pass, once a minute, and at once when a signal has come. aux_worker_main only. */
+static void log_rt_line(u64 now)
+{
+    static u64 at_us, cpu_us;
+    static u32 said, said37;
+    const u32 sigs = __atomic_load_n(&g_rt_sigs, __ATOMIC_RELAXED), s37 = __atomic_load_n(&g_sig37, __ATOMIC_RELAXED);
+    if (at_us && sigs == said && now - at_us < 60000000ULL) return;
+    const u64 cpu = __atomic_load_n(&g_usb_cpu_us, __ATOMIC_RELAXED);
+    char m[160], *mp = m;
+    mp = buf_str(mp, "[perf] sig37="); mp = buf_u64(mp, (u64)s37);
+    mp = buf_str(mp, " rtsig=");       mp = buf_u64(mp, (u64)sigs);
+    mp = buf_str(mp, " usb%=");        mp = buf_u64(mp, at_us && now > at_us ? (cpu - cpu_us) * 100u / (now - at_us) : 0ULL);
+    if (s37 != said37) mp = buf_str(mp, " (a core reached the kernel's real-time limit)");
+    *mp++ = '\n';
+    log_write(1, m, (size_t)(mp - m));
+    at_us = now;
+    cpu_us = cpu;
+    said = sigs;
+    said37 = s37;
+}
+
 static void aux_worker_main(void)
 {
     sc6(SYS_setpriority, 0, 0, (u64)(s64)4, 0, 0, 0); /* background: never preempt USB3/demod */
@@ -2546,6 +2581,7 @@ static void aux_worker_main(void)
             mem_us = now_us();
             log_mem_line();
         }
+        log_rt_line(now_us());
         sc6(SYS_futex, (u64)&g_aux_seq, (u64)FUTEX_WAIT_PRIVATE, (u64)seq, 0, 0, 0);
     }
 }
@@ -3414,7 +3450,8 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq)
                 if (v >= 0 && v <= 2) g_video_mode = (v == 1) ? 1 : 0;
             }
         } else if (starts_with(line, "low_latency=")) {
-            __atomic_store_n(&g_low_latency, parse_dec(line + 12) != 0, __ATOMIC_RELAXED);
+            int lv = parse_dec(line + 12);
+            __atomic_store_n(&g_low_latency, lv < 0 ? 0 : lv > 3 ? 3 : lv, __ATOMIC_RELAXED);
         } else if (starts_with(line, "deinterlace=")) {
             const char *dv = line + 12;
             if (starts_with(dv, "bob")) __atomic_store_n(&g_deinterlace, 0, __ATOMIC_RELAXED);
@@ -4221,7 +4258,7 @@ static void spec_reap_out(int fd)
     sys_ioctl(fd, USBDEVFS_DISCARDURB, &g_spec_urb);
     while (g_spec_urb_live) {
         struct usbdevfs_urb *u = NULL;
-        if (sys_ioctl(fd, USBDEVFS_REAPURB, &u) < 0) { g_spec_urb_live = 0; break; }
+        if (sys_reap_urb(fd, &u) < 0) { g_spec_urb_live = 0; break; }
         spec_urb_reaped(u);
     }
 }
@@ -4341,7 +4378,7 @@ static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms, const str
                 for (u32 i = 0u; i < ASYNC_URB_N; i++) sys_ioctl(fd, USBDEVFS_DISCARDURB, &g_async_urbs[i]);
                 while (queued > 0u) {
                     struct usbdevfs_urb *reaped = NULL;
-                    if (sys_ioctl(fd, USBDEVFS_REAPURB, &reaped) < 0) break;
+                    if (sys_reap_urb(fd, &reaped) < 0) break;
                     if (spec_urb_reaped(reaped)) continue;
                     queued--;
                 }
@@ -4482,7 +4519,7 @@ static void spec_discard(int fd)
 static void par_helper_loop(int id)
 {
     sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0);
-    set_cpu_affinity(g_dec_cpus); /* Cores 0-2 (exp_dec_cores12: 1-2); Core 3 reserved for n3_analog_disp */
+    set_cpu_affinity(g_dec_cpus); /* Cores 1-2 (dec_cores012: 0-2); Core 3 reserved for n3_analog_disp */
     set_rt_fifo(30);
     n3_rt_budget rb;
     n3_rt_budget_start(&rb, now_us(), thread_cpu_us());
@@ -4518,7 +4555,7 @@ static void par_helper_1(void) { par_helper_loop(1); }
 static u32 g_par_calls, g_par_disp, g_par_disp3;   /* telemetry: parfor calls, of them on helpers, on two helpers */
 
 /* Slices and helper count: n3_parfor_plan.h. Three threads from 24 rows on (8 rows a slice) when the decode mask
- * has three cores; two on a two-core mask (exp_dec_cores12). Before §40.2 two helpers needed >= 45 rows. */
+ * has three cores (dec_cores012); two on the default two-core mask. Before §40.2 two helpers needed >= 45 rows. */
 static void parfor_dispatch(int total_rows, cvbs_slice_fn fn, void *ctx)
 {
     g_par_calls++;
@@ -4759,7 +4796,7 @@ static __attribute__((noinline)) void freeze_report(int cause, const n3_freeze *
  * each field presented when it closes. No lock: static after 120 ms (the last field holds until then). */
 static void demod_worker_main(void)
 {
-    u32 seen_epoch = 0xffffffffu, seen_reset_epoch = 0u, last_vmode = 0xffffffffu;
+    u32 seen_epoch = 0xffffffffu, seen_freq = 0u, seen_reset_epoch = 0u, last_vmode = 0xffffffffu;
     int field_rows = 0;           /* rows of the open field already finished */
     int field_poor = 0;           /* its strips that coasted on the grid or slipped */
     n3_video_lock video_lock;
@@ -4773,13 +4810,14 @@ static void demod_worker_main(void)
     u32 p_arr_n = 0u;
     u64 p_q_us = 0ULL;   /* stream ahead of the decoder when it starts the closing step */
     u64 step_need = 0ULL;
+    n3_field_clock field_clock = { 0 };
     n3_freeze fz;
     mset(&fz, 0, sizeof fz);
     u64 majflt = thread_major_faults();   /* at the last [perf] line */
 
     log_use_ring(&g_log_video);
     sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0); /* high demod priority below USB3 reaper (-16) */
-    set_cpu_affinity(g_dec_cpus); /* Cores 0-2 (exp_dec_cores12: 1-2); Core 3 reserved for n3_analog_disp */
+    set_cpu_affinity(g_dec_cpus); /* Cores 1-2 (dec_cores012: 0-2); Core 3 reserved for n3_analog_disp */
     set_rt_fifo(30);
     n3_rt_budget rb;
     n3_rt_budget_start(&rb, now_us(), thread_cpu_us());
@@ -4816,6 +4854,8 @@ static void demod_worker_main(void)
         int low_latency = __atomic_load_n(&g_low_latency, __ATOMIC_RELAXED);
         if (cur_epoch != seen_epoch || cur_vmode != last_vmode || do_reset) {
             /* new stream epoch (retune, antenna, mode): positions before it are another signal */
+            const int same_camera = cur_freq == seen_freq && cur_vmode == last_vmode && !do_reset;
+            seen_freq = cur_freq;
             seen_epoch = cur_epoch;
             last_vmode = cur_vmode;
             g_stage_open = 0;
@@ -4826,7 +4866,8 @@ static void demod_worker_main(void)
             mset(&video_lock, 0, sizeof video_lock);
             __atomic_store_n(&g_st_on_time, 0u, __ATOMIC_RELAXED);
             demod_ensure_config(cur_vmode, do_reset, cur_ant, low_latency);
-            cvbs_reset(g_cv);
+            if (same_camera) cvbs_restart(g_cv);
+            else cvbs_reset(g_cv);
             conc_seen = cvbs_stats(g_cv)->rows_concealed;
         } else {
             demod_ensure_config(cur_vmode, 0, cur_ant, low_latency);
@@ -4914,11 +4955,12 @@ static void demod_worker_main(void)
             log_abnormal_field(&o, t1, cur_epoch, g_shm_seq_counter + 1, late);
 #endif
             const u32 fnum = ++g_pipe_frames;
-            /* field's last samples in: stamped on the slot (lat_us=) and timed below (arr2buf_us=) */
+            /* field's last samples in: timed below (arr2buf_us=), and by the sample clock on the slot (lat_us=, CRT/Ultra) */
             const u64 arr = (!late && step_need) ? bb_arrival_us(step_need) : 0ULL;
+            const u64 field_end = n3_field_end(&field_clock, step_need, arr, g_cv_fs);
             const u64 r0 = now_us();
             render_live_video_canvas(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant, hs,
-                                     ++g_shm_seq_counter, 1, NULL, 0u, arr);
+                                     ++g_shm_seq_counter, 1, NULL, 0u, field_end);
             const u64 r1 = now_us();
             p_ren_us += r1 - r0;
             n3_freeze_max(&fz.file, r1 - r0);
@@ -4931,7 +4973,9 @@ static void demod_worker_main(void)
             }
             g_field_seq++;
             g_stage_open = 0;
-            if (fnum == 1u || (fnum & 15u) == 0u)
+            /* Publish every 8 frames (~133 ms NTSC / ~160 ms PAL) during initial bring-up so
+             * stream_healthy's 0.3 s poll attaches the 5D joystick ~3 s faster; steady-state stays 16 frames. */
+            if (fnum == 1u || (fnum <= 120u ? (fnum & 7u) == 0u : (fnum & 15u) == 0u))
                 write_analog_status(1, dbm, fnum, (u32)((r1 - g_pipe_t_start) / 1000000ULL));
 
             /* AUTO diversity: only re-probe after sustained poor fields (~0.75s) so brief blips
@@ -5378,11 +5422,14 @@ static void dvr_worker_main(void)
 /* ---- Main entry point ---- */
 int c_main(int argc, char **argv)
 {
+    /* First of all, before any thread: signal 37 would end the receiver in flight (issue 81). */
+    if (n3_rt_sig_install(set_rt_action)) err_str("[sdr] no handler for the kernel's real-time signals\n");
     sys_mkdir(ODJI_DIR, 0777);
     load_saved_scan_results();
 
     int mode_scan_once = 0;
     int scan_all = 0;
+    int resumed = 0;   /* --resume: the launcher started us again in a running session */
     const char *ppm_out = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -5397,11 +5444,13 @@ int c_main(int argc, char **argv)
             g_aspect_16_9 = (starts_with(a, "16")) ? 1 : 0;
         } else if (streq(argv[i], "--ppm") && i + 1 < argc) {
             ppm_out = argv[++i];
+        } else if (streq(argv[i], "--resume")) {
+            resumed = 1;
         } else if (streq(argv[i], "--version")) {
             out_str("AnalG3N v" ANALG3N_VERSION "\n");
             return 0;
         } else if (streq(argv[i], "--help") || streq(argv[i], "-h")) {
-            out_str("Usage: s2_sdr_daemon [--daemon | --scan-once [common|all]] [--aspect 4:3|16:9] [--invert 0|1] [--ppm file] [--version]\n");
+            out_str("Usage: s2_sdr_daemon [--daemon | --resume | --scan-once [common|all]] [--aspect 4:3|16:9] [--invert 0|1] [--ppm file] [--version]\n");
             return 0;
         }
     }
@@ -5425,9 +5474,9 @@ int c_main(int argc, char **argv)
     g_strips8 = path_exists(PATH_EXP_STRIPS8) ? 1 : 0;
     g_tail_overlap = path_exists(PATH_NO_TAIL_OVERLAP) ? 0u : 1u;
     if (!g_tail_overlap) out_str("[sdr] " PATH_NO_TAIL_OVERLAP ": last strip sent whole\n");
-    g_dec_cpus = path_exists(PATH_EXP_DEC_CORES12) ? N3_DEC_CPUS_CORES12 : N3_DEC_CPUS_DEFAULT;
+    g_dec_cpus = path_exists(PATH_DEC_CORES012) ? N3_DEC_CPUS_CORES012 : N3_DEC_CPUS_DEFAULT;
     if (g_strips8) out_str("[sdr] " PATH_EXP_STRIPS8 ": 8 decoder strips per field\n");
-    if (g_dec_cpus != N3_DEC_CPUS_DEFAULT) out_str("[sdr] " PATH_EXP_DEC_CORES12 ": decode threads on Cores 1-2, parfor in two\n");
+    if (g_dec_cpus != N3_DEC_CPUS_DEFAULT) out_str("[sdr] " PATH_DEC_CORES012 ": decode threads on Cores 0-2, parfor in three\n");
 
     /* Snapshot current analog.cmd EOF BEFORE any USB probe so commands arriving during startup are never lost */
     sdr_cmd_cursor cmd_cur = { 0, 0 };
@@ -5612,7 +5661,9 @@ int c_main(int argc, char **argv)
                             int fresh = !was_analog || fd < 0; /* radio not yet set up for this mode */
                             if (!was_analog) {
                                 g_start_tries = 0u;
-                                start_wait = 1;
+                                /* A session that had its picture is not ended after START_TRIES_MAX setups. */
+                                start_wait = !resumed;
+                                resumed = 0;
                                 if (worker_ok) frames = g_pipe_frames;
                                 start_frames = frames;
                                 sys_unlink(PATH_RF_STATUS); /* an earlier session's message */
@@ -6369,6 +6420,7 @@ int c_main(int argc, char **argv)
                     quad_rate_tries = 0u;
                     u64 usb_dt_ms = (now_us() - t_u0) / 1000ULL;
                     __atomic_store_n(&g_bb_usb_ms, (u32)usb_dt_ms, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_usb_cpu_us, thread_cpu_us(), __ATOMIC_RELAXED);
                     u32 cur_pk_iq = (rsp.status >> 16) & 0xffffu;
 
                     /* Live dup=1 self-heal: if DUAL 2+3 (0x0c) ever lands in 16 B/sample duplicated

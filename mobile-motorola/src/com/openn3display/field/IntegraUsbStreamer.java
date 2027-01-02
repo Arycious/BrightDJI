@@ -48,8 +48,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class IntegraUsbStreamer {
 
     public static final int DJI_VID = 0x2CA3;
-    public static final int PID_INTEGRA_HALO = 0x0021;
+    public static final int PID_GOGGLES_V2 = 0x001F;
     public static final int PID_DJI_STOCK = 0x0020;
+    public static final int PID_INTEGRA_HALO = 0x0021;
+    private static final byte[] RMVT_MAGIC = new byte[]{0x52, 0x4D, 0x56, 0x54}; // "RMVT"
 
     private static final int HALO_CLASS = 0xFF;
     private static final int HALO_SUBCLASS = 0x48; // 'H'
@@ -92,7 +94,7 @@ public final class IntegraUsbStreamer {
     public static boolean isDjiIntegraUsbDevice(UsbDevice dev) {
         if (dev == null || dev.getVendorId() != DJI_VID) return false;
         int pid = dev.getProductId();
-        return pid == PID_INTEGRA_HALO || pid == PID_DJI_STOCK;
+        return pid == PID_INTEGRA_HALO || pid == PID_DJI_STOCK || pid == PID_GOGGLES_V2;
     }
 
     public static boolean hasHaloFastUsbInterface(UsbDevice dev) {
@@ -255,6 +257,33 @@ public final class IntegraUsbStreamer {
         if (active.get() || dev == null || usbManager == null) return false;
         if (!usbManager.hasPermission(dev)) return false;
 
+        // Priority 0: DJI FPV Goggles V2 (0x2CA3:0x001F) RMVT Bulk H.264 Live-Out (Stock & WTFOS!)
+        if (dev.getProductId() == PID_GOGGLES_V2) {
+            UsbInterface rmvtIface = findGogglesV2RmvtInterface(dev);
+            if (rmvtIface != null) {
+                UsbEndpoint epOut = findBulkOutEndpoint(rmvtIface);
+                UsbEndpoint epIn = findBulkInEndpoint(rmvtIface);
+                if (epOut != null && epIn != null) {
+                    UsbDeviceConnection conn = usbManager.openDevice(dev);
+                    if (conn != null && conn.claimInterface(rmvtIface, true)) {
+                        conn.bulkTransfer(epOut, RMVT_MAGIC, RMVT_MAGIC.length, 500);
+                        usbConn = conn;
+                        usbIface = rmvtIface;
+                        active.set(true);
+                        activeMode = "Goggles V2 RMVT";
+                        listener.onStatus("Goggles V2 RMVT verbunden - warte auf H.264...", "#5AC8FA");
+                        usbThread = new Thread(
+                                () -> runAvcBulkLoop(conn, epIn, "DJI FPV Goggles V2", "RMVT-USB"),
+                                "v2-rmvt-rx");
+                        usbThread.setDaemon(true);
+                        usbThread.start();
+                        return true;
+                    }
+                    if (conn != null) conn.close();
+                }
+            }
+        }
+
         // Priority 1: HaloOS Fast USB Video (0xFF/0x48/0x4F bulk-IN H.264)
         UsbInterface fastIface = findHaloFastUsbInterface(dev);
         if (fastIface != null) {
@@ -340,6 +369,14 @@ public final class IntegraUsbStreamer {
     // ---- HaloOS Fast USB Video (0xFF/0x48/0x4F bulk-IN H.264 -> MediaCodec -> JPEG) ----
 
     private void runHaloFastUsbLoop(UsbDeviceConnection conn, UsbEndpoint epIn) {
+        runAvcBulkLoop(conn, epIn, "Integra HaloOS", "Fast-USB");
+    }
+
+    private void runAvcBulkLoop(
+            UsbDeviceConnection conn,
+            UsbEndpoint epIn,
+            final String sourceLabel,
+            final String transportTag) {
         byte[] usbBuf = new byte[65536];
         ByteArrayOutputStream nalBuf = new ByteArrayOutputStream(262144);
         MediaCodec codec = null;
@@ -386,7 +423,7 @@ public final class IntegraUsbStreamer {
                         if (codec == null && sps != null && pps != null) {
                             codec = createAvcDecoder(sps, pps);
                             if (codec != null) {
-                                listener.onStatus("LIVE Integra HaloOS (Fast-USB H.264)", "#4CC38A");
+                                listener.onStatus("LIVE " + sourceLabel + " (" + transportTag + " H.264)", "#4CC38A");
                             }
                         }
 
@@ -415,7 +452,7 @@ public final class IntegraUsbStreamer {
                                             byte[] jpg = yuv420ImageToJpeg(img, 82);
                                             if (jpg != null && jpg.length > 100) {
                                                 lastJpegMs = now;
-                                                listener.onFrameJpeg(jpg, "Integra HaloOS", "Fast-USB");
+                                                listener.onFrameJpeg(jpg, sourceLabel, transportTag);
                                             }
                                         }
                                     } catch (Exception ignored) {
@@ -535,6 +572,30 @@ public final class IntegraUsbStreamer {
         return null;
     }
 
+    private static UsbInterface findGogglesV2RmvtInterface(UsbDevice dev) {
+        if (dev == null) return null;
+        UsbInterface fallback = null;
+        for (int i = 0; i < dev.getInterfaceCount(); i++) {
+            UsbInterface iface = dev.getInterface(i);
+            if (findBulkInEndpoint(iface) != null && findBulkOutEndpoint(iface) != null) {
+                if (iface.getId() == 3) return iface;
+                if (iface.getInterfaceClass() == 0xFF && fallback == null) fallback = iface;
+            }
+        }
+        return fallback;
+    }
+
+    private static UsbEndpoint findBulkOutEndpoint(UsbInterface iface) {
+        for (int j = 0; j < iface.getEndpointCount(); j++) {
+            UsbEndpoint ep = iface.getEndpoint(j);
+            if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK
+                    && ep.getDirection() == UsbConstants.USB_DIR_OUT) {
+                return ep;
+            }
+        }
+        return null;
+    }
+
     private static UsbEndpoint findBulkInEndpoint(UsbInterface iface) {
         for (int j = 0; j < iface.getEndpointCount(); j++) {
             UsbEndpoint ep = iface.getEndpoint(j);
@@ -561,13 +622,18 @@ public final class IntegraUsbStreamer {
         }
     }
 
-    private static int findStartCode(byte[] data, int from, int len) {
+    static int findAnnexBStartCode(byte[] data, int from, int len) {
         for (int i = from; i <= len - 4; i++) {
-            if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) {
-                return i;
+            if (data[i] == 0 && data[i + 1] == 0) {
+                if (data[i + 2] == 1) return i;
+                if (data[i + 2] == 0 && data[i + 3] == 1) return i;
             }
         }
         return -1;
+    }
+
+    private static int findStartCode(byte[] data, int from, int len) {
+        return findAnnexBStartCode(data, from, len);
     }
 
     private static byte[] copySlice(byte[] src, int off, int len) {
@@ -602,6 +668,10 @@ public final class IntegraUsbStreamer {
         byte[] out = new byte[buf.remaining()];
         buf.get(out);
         return out;
+    }
+
+    static byte[] encodeYuv420ImageToJpeg(Image img, int quality) {
+        return yuv420ImageToJpeg(img, quality);
     }
 
     private static byte[] yuv420ImageToJpeg(Image img, int quality) {

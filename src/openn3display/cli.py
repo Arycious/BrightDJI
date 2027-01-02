@@ -154,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     p_osd.add_argument("--callsign", default=None, help="Pilot callsign (up to 24 ASCII chars)")
     p_osd.add_argument("--craft", default=None, help="Craft name / custom text")
     p_osd.add_argument("--font-file", default=None, help="Custom font file (.ttf, .otf, Betaflight .mcm, or .n3font)")
-    p_osd.add_argument("--boost", type=int, choices=range(0, 4), default=None, help="Analog latency/quality boost profile (0..3)")
+    p_osd.add_argument("--boost", type=int, choices=range(0, 5), default=None, help="Analog latency/quality boost profile (0..4)")
     p_osd.add_argument("--field-stream", choices=["on", "off"], default=None, help="Enable standalone on-goggles phone stream (:8080)")
     p_osd.add_argument("--field-fps", type=int, default=None, help="Phone stream target FPS (5..60)")
     p_osd.add_argument("--local-only", action="store_true", help="Save locally without pushing over ADB")
@@ -396,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.craft is not None:
             ocfg.craft = args.craft
         if args.boost is not None:
-            ocfg.analog_boost = max(0, min(3, args.boost))
+            ocfg.analog_boost = max(0, min(4, args.boost))
         if args.field_stream is not None:
             ocfg.field_stream_enabled = args.field_stream == "on"
         if args.field_fps is not None:

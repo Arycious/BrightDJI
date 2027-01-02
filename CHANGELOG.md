@@ -1,6 +1,26 @@
 # Changelog
 
-All notable changes to **OpenN3Display** and **Better Open N3** are documented in this file.
+All notable changes to **BrightDJI** *(formerly Better Open N3, built on OpenN3Display)* are documented in this file.
+
+## [0.8.0-brightdji] — (2027-01-02)
+
+- **World's First Native Walksnail Avatar v2 Receiver on DJI Goggles N3 (`device/avatar-ofdm/`, `tools/cevax_asm.py`, `walksnail.py`, `walksnail_page.py`, `mod_n3_menu.c`):**
+  - **100 % Clean-Room `GPL-3.0-or-later` Architecture (Zero Extra Hardware, 100 % Volatile RAM-Only):** Drives N3's internal Sparrow2 radio across all 4 antennas (`1×4 SIMO` IRC/MRC `+6.0 dB` with deterministic N3 inverted `SPI0=Ant 2,3 / SPI1=Ant 0,1` verification) and stages a 304-byte clean-room **CEVA-X VLIW Dual-Vector 4R-MRC + Radix-2 OFDM DSP overlay** (`tools/cevax_asm.py`). Cancelling or holding Back (`>= 1.2 s`) resets Sparrow2 via `GPIO0` back to 100 % stock DJI O4 digital RF.
+  - **Walksnail Avatar v2 RF & FEC Stack (Tailored for Meteor 1S / Avatar HD Mini 1S Indoors & Through Concrete):**
+    - **Soft-Chase HARQ LLR Combining (`+3.0 dB` Retry Gain):** Preserves soft `int16_t llr[2304]` buffers across micro-ARQ retries (`LLR_sum = clamp(LLR_try1 + LLR_try2)`), rescuing packets where both transmissions fail QC-LDPC individually.
+    - **192-Pilot CPE Phase-Noise De-Rotation & 3-Tap Wiener Multipath Smoothing (`+2.1 dB` Indoor EVM):** Cancels oscillator phase rotation and smooths short-delay-spread indoor wall reflections across all 4 antennas.
+    - **Online 16-Subband EWMA Whitening + 2D Dynamic Bitrate Corrector (`LDPC-Headroom + Ceiling-Memory`):** Eliminates both the `7–9 Mbps` sticky low-bitrate bug next to 5.8 GHz Wi-Fi routers AND static-counter sawtooth pumping at the range cliff, paired with a **2.5 s TDMA Obstacle Flywheel** and mirrored dual-subband (`quiet_sb[0..1]`) uplink commands.
+  - **Live VTX H.265/HEVC Encoder & Pre-Encode Camera ISP Steering (`0xFE 0xA5` Uplink):**
+    - **Auto `720p60` ↔ `720p100` Coupling:** `Clean HD` (`~27.4 ms`) and `Race Boost 60 Hz` (`~24.9 ms`) steer the Mini 1S VTX to `720p60` (`1:1` locked to N3 `60.00 Hz` VSYNC); **`Brechstange`** automatically switches the VTX encoder to **`720p100` High-Frame-Rate (`~19.5 ms` glass-to-glass, `-12.5 ms` vs. `open-avatar` G3)**.
+    - **92 % PHY Bitrate-Shaping Headroom + Center-ROI (`-3/-4 QP`) + 4-Row Staggered Rolling Intra-Refresh (GDR) + `VPS/SPS/PPS` Header Cache (`0 ms` instant post-wall re-lock)** + **10 mW Disarmed Auto-Standby** protecting 1S Whoops on the bench.
+  - **Zero-Copy Lock-Free SHM (`avatar_shm.h`, `"AVS1"`) → DUSS VC8000D HEVC (`codec=1`, `no_reorder=1`) → NEON `1.5×` Luma-CAS & Temporal Slice-Healing:**
+    - Replaces loopback TCP with zero-copy `mmap` + `futex` + Early Slice-Boundary Pre-Staging (`-1.7 ms`).
+    - **Temporal NV12 Slice-Healing** copies any missing strip seamlessly from the prior clean reference frame (`0 ms` freeze, zero green/gray corruption bars) and queues targeted `AR9201_CTL_SLICE_INTRA` micro-refresh.
+    - **Exact Stock Walksnail FOV (`16:9 Standard` `1280×720 → 1920×1080` & `4:3 Full 160° Sensor` `960×720 → 1440×1080`)**, Zero-Halo **Luma-Only CAS (`0..3`)**, and **Dark-Chroma "Anti-Confetti" Shadow Filter** (`4×` lower dark CMOS color speckle).
+  - **100 % PC-Free Goggles Control (`Settings > Walksnail Avatar` + Live 5D-Stick):** Full native DJI Embedded Wizard submenu (Start, Over-the-Air Mini 1S Bind, Channel `1–8`, Bandwidth `25/50/Auto`, Profile, Latency Mode, 2D Rate Corrector, **4 Manual Image/Encoder Profiles** `Indoor Low-Light 1S / Outdoor Dynamic / Race Crisp / Raw Neutral`, Aspect Ratio `16:9 / 4:3`, CAS Sharpness `Auto / 0..3`, TX Power, Auto-Standby, FCC Mode, USB-MTP-Safe Takeoff DVR & HUD) + in-flight **5D-Stick** (`Hold Up >= 0.6 s` cycles Image/Encoder Profile live in flight!).
+- **BrightDJI Multi-Goggles Suite (All 5 DJI Goggles), Design 4 v2 10-Language UI, Custom Boot Visuals & 33-Repo Radar:**
+  - Unified 10-language (`DE/EN/ES/FR/IT/PL/PT/TR/ZH/JA`) Stealth-Brutalist v2 Windows UI (`BrightDJI`), **BRIGHT** startup logo + **BrightPV / custom photo** disconnect wallpaper (`0` `/system` writes), **BRIGHT Solar Drift** startup-sound studio across all 5 DJI goggles, and **33-repo permanent Upstream Radar** (`tools/upstream_repos.json` & `tools/check_upstream_updates.py`).
+  - Synced upstream `OpenN3Display` `v0.7.1`, `v0.7.2` (PRs `#85`, `#89`, `#90`), and PR `#93` **authoritative `ro.build.version.incremental` (`29024` = `01.00.0900`) firmware brick-guard** + **5-sensor median E3T SoC thermal monitoring**, plus O4 Digital OSD warning-icon bounding-box fix and fast parallel ADB startup.
 
 ## [0.6.3-better-n3.7] — (2026-12-25)
 

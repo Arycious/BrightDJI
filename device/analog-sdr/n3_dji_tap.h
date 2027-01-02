@@ -521,7 +521,8 @@ int duss_hal_display_push_frame(void *h, int8_t plane, void *desc)
     /* Live DJI O4 Custom OSD Overlay on GRAP0 (dji_glasses only, plane 5 — never touches VIDEO0!) */
     if (plane == 5 && desc &&
         __atomic_load_n(&dji_tap_role, __ATOMIC_RELAXED) != 2 &&
-        __atomic_load_n(&g_n3_o4_osd.enabled, __ATOMIC_RELAXED)) {
+        (__atomic_load_n(&g_n3_o4_osd.enabled, __ATOMIC_RELAXED) ||
+         __atomic_load_n(&g_n3_o4_any_patch_active, __ATOMIC_RELAXED))) {
         if (pthread_mutex_trylock(&g_tap_lock) == 0) {
             void *omem   = n3_tap_desc_ptr(desc, 0x20);
             uint32_t ow  = n3_tap_desc_u32(desc, 0x38);

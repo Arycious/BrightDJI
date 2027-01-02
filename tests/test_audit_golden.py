@@ -43,13 +43,25 @@ def _lines(text: str) -> dict[str, tuple[str, str]]:
     return out
 
 
-def _enforced(key: str) -> bool:
+def _is_clang(cc: str) -> bool:
+    try:
+        ver = subprocess.run([cc, "--version"], capture_output=True, text=True, timeout=10).stdout
+        return "clang" in ver.lower()
+    except OSError:
+        return False
+
+
+def _enforced(key: str, *, is_clang: bool = False) -> bool:
+    # `rate sweep` and `ring_snap sweep` in golden_sdr.c use `xr() >> (xr() & 15)`, whose two PRNG calls
+    # have unspecified C11 operand evaluation order (right-to-left in GNU MinGW GCC vs left-to-right in Clang).
+    if is_clang and key in ("rate sweep", "ring_snap sweep"):
+        return False
     if sys.platform == "win32" and platform.machine().lower() in ("amd64", "x86_64"):
         return True
     return not key.startswith("dec.") or "/cnr0/" in key
 
 
-def _check(got_text: str, expected_file: str, subset: bool) -> None:
+def _check(got_text: str, expected_file: str, subset: bool, *, is_clang: bool = False) -> None:
     got = _lines(got_text)
     want = _lines((GOLD / expected_file).read_text(encoding="utf-8"))
     assert got, "the harness printed nothing"
@@ -57,20 +69,21 @@ def _check(got_text: str, expected_file: str, subset: bool) -> None:
         assert sorted(got) == sorted(want), "stage list differs from the stored corpus"
     missing = [k for k in got if k not in want]
     assert missing == [], f"cases not in {expected_file}: {missing[:5]}"
-    moved = [f"{k}: {got[k]} != {want[k]}" for k in got if got[k] != want[k] and _enforced(k)]
+    moved = [f"{k}: {got[k]} != {want[k]}" for k in got if got[k] != want[k] and _enforced(k, is_clang=is_clang)]
     assert moved == [], f"{len(moved)} stage outputs differ from main:\n" + "\n".join(moved[:20])
 
 
 def test_golden_receiver_side(tmp_path: Path) -> None:
+    cc = _compiler()
     exe = tmp_path / "golden_sdr.exe"
     extra = os.environ.get("N3_TEST_CFLAGS", "").split()
     srcs = [GOLD / "golden_sdr.c", *[AN / "sdr" / "cvbs" / f"{n}.c" for n in CVBS]]
-    subprocess.run([_compiler(), "-O3", *extra, "-I", REPO / "device/pc-display/include", "-I", AN, "-I", AN / "sdr",
-                    *srcs, "-lm", "-o", exe], check=True, timeout=120)
+    subprocess.run([cc, "-O3", *extra, "-I", REPO / "device/pc-display/include", "-I", AN, "-I", AN / "sdr",
+                    *srcs, "-lm", "-pthread", "-o", exe], check=True, timeout=120)
     full = os.environ.get("N3_AUDIT_GOLDEN_FULL") == "1"
     run = subprocess.run([exe] + ([] if full else ["quick"]), cwd=tmp_path, capture_output=True, check=True,
                          timeout=1800 if (full or extra) else 300)
-    _check(run.stdout.decode(), "expected_sdr.txt", subset=not full)
+    _check(run.stdout.decode(), "expected_sdr.txt", subset=not full, is_clang=_is_clang(cc))
 
 
 def test_golden_renderer_side(tmp_path: Path) -> None:

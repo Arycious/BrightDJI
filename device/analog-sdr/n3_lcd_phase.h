@@ -69,6 +69,7 @@ typedef struct {
     int is_pal;      /* 1 = 50.00 Hz PAL signal, 0 = 59.94 Hz NTSC signal */
     uint32_t trouble; /* beam_state.trouble */
     uint32_t lag;    /* from the end of a field to the push of its complete frame, smoothed */
+    int move;        /* us by which the renderer wants the VSYNC later (>0) or earlier (<0); consumed by watcher */
     int retuned;     /* another channel, or a longer time without a picture, since the last lock */
 } n3_lcd_shared;
 
@@ -350,6 +351,17 @@ static double n3_lcd_earlier(void)
     return us;
 }
 
+/* After an O4 Air Unit link, DJI switches VOP0 to 2214x1119 (59.94 Hz at stock 148.5 MHz)
+ * and leaves it there for the rest of that power-on (OpenN3Display 42119399f5). Recognize it
+ * safely so Analog phase lock + Zero-Flip CRT still work right after flying O4. */
+static int n3_lcd_is_o4_stock(int fd)
+{
+    n3_lcd_req cur = {0};
+    return ioctl(fd, 0xc4204424UL, &cur) == 0 &&
+           cur.timing[0] == 148500u && cur.timing[1] == 1920u && cur.timing[4] == 2214u &&
+           cur.timing[6] == 1080u && cur.timing[9] == 1119u;
+}
+
 #define N3_LCD_RESTARTS 3 /* by the driver, in one session, for a link that no reset cures: each can blank the panel */
 /* From 60 Hz to 59.94 Hz. */
 static int n3_lcd_lock(int fd, const n3_lcd_req *stock, const n3_lcd_req *tuned, int *owned)
@@ -361,6 +373,35 @@ static int n3_lcd_lock(int fd, const n3_lcd_req *stock, const n3_lcd_req *tuned,
     __atomic_store_n(&n3_lcd->retuned, 0, __ATOMIC_RELEASE);
     n3_lcd_own(*owned = 1); /* Restore even if the change succeeded but readback failed. */
     return n3_lcd_apply(fd, tuned);
+}
+
+/* Moves the VSYNC by us (>0 later, <0 earlier) without a driver pause: runs a few frames at
+ * 2145x1156 (+14.444 us/frame) or 2145x1154 (-14.444 us/frame), then returns to 2145x1155.
+ * Each VBI register change skips ~42 empty VFP lines (~610 us), compensated by +2*N3_LCD_SKIP_US.
+ * Returns 1 on success, 0 if a change failed. */
+#define N3_LCD_LINE_US     14.444
+#define N3_LCD_SKIP_US     610
+#define N3_LCD_STEP_MAX_US 2000
+static int n3_lcd_step(pid_t owner, const n3_lcd_req *tuned, int us)
+{
+    const int clamped = us > N3_LCD_STEP_MAX_US ? N3_LCD_STEP_MAX_US
+                      : us < -N3_LCD_STEP_MAX_US ? -N3_LCD_STEP_MAX_US : us;
+    const int run = clamped + 2 * N3_LCD_SKIP_US;
+    const uint64_t frames = (uint64_t)(abs(run) / N3_LCD_LINE_US + 0.5);
+    n3_lcd_find_driver();
+    n3_lcd_driver_priority(1);
+    int done = n3_regs_set(n3_regs_known(2145, run > 0 ? 1156 : 1154));
+    n3_lcd_driver_priority(0);
+    const uint64_t end = now_us() + frames * (uint64_t)N3_LCD_NTSC_US;
+    while (done && n3_lcd_live(owner) && now_us() + 60000u < end) { /* n3_regs_set checks link for 60 ms */
+        usleep(20000);
+        done = !n3_regs_dark() && n3_regs_link_well();
+    }
+    if (n3_regs_dark()) return 0;
+    n3_lcd_driver_priority(1);
+    done = n3_regs_set(n3_lcd_known(tuned)) && done;
+    n3_lcd_driver_priority(0);
+    return done;
 }
 
 static void n3_lcd_control(pid_t owner)
@@ -377,8 +418,16 @@ static void n3_lcd_control(pid_t owner)
     n3_lcd_req stock, tuned, pal50;
     n3_lcd_timings(&stock, &tuned);
     n3_lcd_pal_timing(&stock, &pal50);
-    if (n3_lcd_matches(fd, &tuned) || n3_lcd_matches(fd, &pal50)) /* a session that was killed left it behind */
+    if (n3_lcd_matches(fd, &tuned) || n3_lcd_matches(fd, &pal50) || n3_regs_now() >= N3_REGS_MOVING) /* a session that was killed left it behind */
         fprintf(stderr, "LCDPHASE %s left by an earlier session\n", n3_lcd_apply(fd, &stock) ? "restored 60 Hz" : "restore failed");
+    else if (n3_lcd_is_o4_stock(fd)) {
+        /* DJI left VOP0 at 2214x1119 (59.94 Hz) after an O4 drone link; switch once to stock 60 Hz
+         * (2200x1125) so 60 Hz phase walk and zero-gap MMIO micro-stepping work cleanly. */
+        if (n3_lcd_apply(fd, &stock)) {
+            fprintf(stderr, "LCDPHASE normalized post-O4 59.94 Hz (2214x1119) to stock 60 Hz\n");
+            if (!n3_regs_lcdc && n3_regs_open()) n3_regs_error_irq(0);
+        }
+    }
 
     int owned = 0, hits = 0, beam = 0, cur_pal = 0, lost = 0, restarts = 0, pal_hops = 0;
     int pal50_disabled = access(N3_LCD_NO_PAL50_PATH, F_OK) == 0;
@@ -435,6 +484,19 @@ static void n3_lcd_control(pid_t owner)
             next = at + 1000000u;
         }
         const int signal_state = n3_lcd_signal(good, at, owned);
+        const int move = __atomic_exchange_n(&n3_lcd->move, 0, __ATOMIC_ACQ_REL);
+        if (move && owned && beam && !cur_pal && signal_state == 2 && n3_regs_lcdc && !n3_lcd_by_driver) {
+            const int done = n3_lcd_step(owner, &tuned, move);
+            fprintf(stderr, "LCDPHASE moved by %d us%s\n", move, done ? "" : ": failed");
+            if (!done) {
+                n3_lcd_by_driver = n3_regs_touched;
+                if (!n3_lcd_apply(fd, &stock)) break;
+                n3_lcd_own(owned = hits = 0);
+            }
+            next = now_us() + 1000000u;
+            drift_since = 0;
+            continue;
+        }
         if (!__atomic_load_n(&n3_lcd->retuned, __ATOMIC_ACQUIRE)) moved_at = 0;
         else if (!moved_at) moved_at = at;
         if (signal_state < 2) {
@@ -542,6 +604,23 @@ static void n3_lcd_control(pid_t owner)
                     }
                     if (drift_since && at - drift_since >= 6000000u &&
                         (at - locked_at >= N3_LCD_RELOCK_US || __atomic_load_n(&n3_lcd->retuned, __ATOMIC_ACQUIRE))) {
+                        /* In CRT NTSC with direct register control, step smoothly back toward target
+                         * instead of dropping to 60 Hz (0 driver pause, 0 blackout). */
+                        if (beam == 2 && n3_regs_lcdc && !n3_lcd_by_driver) {
+                            double err = crt_tgt - phase;
+                            if (err > 0.5 * period) err -= period;
+                            if (err < -0.5 * period) err += period;
+                            if (fabs(err) <= 3500.0) {
+                                const int done = n3_lcd_step(owner, &tuned, (int)err);
+                                fprintf(stderr, "LCDPHASE CRT drift step %d us%s\n", (int)err, done ? "" : ": failed");
+                                if (done) {
+                                    drift_since = 0;
+                                    next = now_us() + 1000000u;
+                                    continue;
+                                }
+                                n3_lcd_by_driver = n3_regs_touched;
+                            }
+                        }
                         if (!n3_lcd_apply(fd, &stock)) break;
                         fprintf(stderr, "LCDPHASE restored 60 Hz (recalibrating, phase %.0f us)\n", phase);
                         n3_lcd_own(owned = hits = 0);
@@ -555,7 +634,12 @@ static void n3_lcd_control(pid_t owner)
                     const double tgt = beam == 2 ? crt_tgt : (beam ? N3_LCD_BEAM_TARGET - earlier : N3_LCD_TARGET);
                     const double shift = n3_regs_lcdc && !n3_lcd_by_driver ? N3_LCD_REGS_SHIFT : N3_LCD_DRIVER_SHIFT;
                     const double want_prior = fmod(tgt + shift, period);
-                    hits = n3_lcd_phase_dist(phase, want_prior, period) < 400.0 ? hits + 1 : 0;
+                    /* In CRT NTSC with direct register control, if phase just passed tgt (would wait
+                     * 13-16.6 s for 60 Hz downward wrap), lock immediately and micro-step upward! */
+                    const double behind = fmod(want_prior - phase + period, period);
+                    const int crt_fast_catch = beam == 2 && n3_regs_lcdc && !n3_lcd_by_driver &&
+                                               behind > 400.0 && behind <= 3600.0;
+                    hits = (n3_lcd_phase_dist(phase, want_prior, period) < 400.0 || crt_fast_catch) ? hits + 1 : 0;
                     if (hits >= 2 && n3_lcd_live(owner) &&
                         __atomic_load_n(&n3_lcd->good, __ATOMIC_ACQUIRE)) {
                         const int done = n3_lcd_lock(fd, &stock, &tuned, &owned);
@@ -564,9 +648,22 @@ static void n3_lcd_control(pid_t owner)
                         known_at = left_at = 0;
                         fprintf(stderr, "LCDPHASE locked 59.94006 Hz%s (prior phase %.0f us)\n",
                                 beam == 2 ? " for CRT" : beam ? " for Beam" : "", phase);
+                        if (crt_fast_catch) {
+                            const int catch_us = (int)(behind > (double)N3_LCD_STEP_MAX_US ? (double)N3_LCD_STEP_MAX_US : behind);
+                            if (n3_lcd_step(owner, &tuned, catch_us)) {
+                                fprintf(stderr, "LCDPHASE CRT fast-catch stepped +%d us\n", catch_us);
+                            } else {
+                                fprintf(stderr, "LCDPHASE CRT fast-catch step failed: restoring 60 Hz\n");
+                                n3_lcd_by_driver = n3_regs_touched;
+                                if (!n3_lcd_apply(fd, &stock)) break;
+                                n3_lcd_own(owned = hits = 0);
+                                next = now_us() + 1000000u;
+                                continue;
+                            }
+                        }
                         if (earlier > 0) fprintf(stderr, "LCDPHASE that is %.0f us earlier than usual\n", earlier);
                         if (beam) __atomic_store_n(&n3_lcd->beam_since, now_us(), __ATOMIC_RELEASE);
-                        next = at + 1000000u;
+                        next = now_us() + 1000000u;
                     }
                 }
             }
@@ -637,6 +734,12 @@ static void n3_lcd_enable(int good)
 static void n3_lcd_retuned(void)
 {
     if (n3_lcd) __atomic_store_n(&n3_lcd->retuned, 1, __ATOMIC_RELEASE);
+}
+
+/* Request a zero-gap VSYNC micro-step (>0 later, <0 earlier) in us for CRT/Ultra pacing. */
+static void n3_lcd_move(int us)
+{
+    if (n3_lcd && us) __atomic_store_n(&n3_lcd->move, us, __ATOMIC_RELEASE);
 }
 
 static void n3_lcd_trouble(uint32_t count)

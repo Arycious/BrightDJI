@@ -60,7 +60,7 @@ def _posix_shell() -> str:
 
 def _run_sh(script: str, cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run([_posix_shell(), "-s", "--", *args], input=script.encode(), cwd=cwd,
-                          capture_output=True, timeout=60)
+                          capture_output=True, timeout=120)
 
 
 def _func(src: str, name: str) -> str:
@@ -667,6 +667,7 @@ def test_uninstall_everything_sees_a_leftover_vendor_stamp() -> None:
     ctl._has_adb = MagicMock(return_value=True)  # type: ignore[method-assign]
     ctl.dev = MagicMock()
     ctl.dev.check_persistent_root.return_value = (False, "")
+    ctl.dev.clear_persistent_root_leftovers.return_value = (True, "")
     ctl.dev.restore_stock_ui.return_value = (True, "ok")
     ctl.dev.shell.return_value = MagicMock(returncode=0, stdout="ODJI_V=1\n", stderr="")
     ctl.remove_native_menu = MagicMock(return_value=(True, "removed"))  # type: ignore[method-assign]

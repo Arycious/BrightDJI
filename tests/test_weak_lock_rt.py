@@ -25,7 +25,7 @@ def test_native(tmp_path: Path, suite: str, sources: list[str]) -> None:
         pytest.skip("Host C compiler unavailable")
     exe = tmp_path / f"{suite}.exe"
     extra = os.environ.get("N3_TEST_CFLAGS", "").split()
-    subprocess.run([compiler, "-O3", *extra, *[SDR / s for s in sources], "-lm", "-o", exe], check=True, timeout=90)
+    subprocess.run([compiler, "-O3", *extra, *[SDR / s for s in sources], "-lm", "-pthread", "-o", exe], check=True, timeout=90)
     out = subprocess.run([exe], cwd=tmp_path, capture_output=True, text=True, timeout=180)
     assert out.returncode == 0, out.stdout + out.stderr
 

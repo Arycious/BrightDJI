@@ -36,6 +36,7 @@ import android.widget.TextView;
 
 import java.io.BufferedReader;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -537,7 +538,7 @@ public class MainActivity extends Activity {
             integraStreamer.startUsbDevice(dev);
         } else if (!usbDevPermissionAsked) {
             usbDevPermissionAsked = true;
-            updateStatusUi("Bitte USB-Zugriff für DJI Goggles Integra erlauben...", "#F2C94C");
+            updateStatusUi("Bitte USB-Zugriff für DJI Goggles erlauben...", "#F2C94C");
             Intent permIntent = new Intent(ACTION_USB_DEV_PERMISSION);
             permIntent.setPackage(getPackageName());
             int piFlags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
@@ -654,6 +655,25 @@ public class MainActivity extends Activity {
         long fpsWindowStart = System.currentTimeMillis();
         int fpsFrames = 0;
 
+        FileOutputStream outStream = null;
+        LogicLinkAoaHelper logicLink = null;
+        try {
+            outStream = new FileOutputStream(pfd.getFileDescriptor());
+            logicLink = new LogicLinkAoaHelper(outStream, new LogicLinkAoaHelper.FrameCallback() {
+                @Override
+                public void onDecodedJpeg(byte[] jpeg) {
+                    publishExternalJpegFrame(jpeg, "DJI Stock Goggles", "LogicLink-AOA");
+                }
+
+                @Override
+                public void onStatus(String msg, String colorHex) {
+                    updateStatusUi(msg, colorHex);
+                }
+            });
+            logicLink.sendRegistration();
+        } catch (Exception ignored) {
+        }
+
         try (FileInputStream in = new FileInputStream(pfd.getFileDescriptor())) {
             while (running.get() && aoaConnected) {
                 int n = in.read(usbBuf);
@@ -675,9 +695,25 @@ public class MainActivity extends Activity {
                 System.arraycopy(usbBuf, 0, rxBuf, rxLen, copy);
                 rxLen += copy;
 
-                // Parse all complete packets from rxBuf
+                // Parse all complete packets from rxBuf (supports BOTH N3F1PKT! AND Stock LogicLink 0x55 0xCC!)
                 int pos = 0;
-                while (pos + PKT_HDR_LEN <= rxLen) {
+                while (pos + 8 <= rxLen) {
+                    if (logicLink != null && (rxBuf[pos] & 0xFF) == 0x55 && (rxBuf[pos + 1] & 0xFF) == 0xCC) {
+                        int llConsumed = logicLink.tryConsumePacket(rxBuf, pos, rxLen);
+                        if (llConsumed == 0) {
+                            break; // wait for rest of LogicLink packet
+                        } else if (llConsumed > 0) {
+                            pos += llConsumed;
+                            continue;
+                        }
+                    }
+                    if (pos + PKT_HDR_LEN > rxLen) {
+                        if (matchesPartialMagic(rxBuf, pos, rxLen - pos)) {
+                            break;
+                        }
+                        pos++;
+                        continue;
+                    }
                     if (!matchesMagic(rxBuf, pos)) {
                         pos++;
                         continue;
@@ -762,8 +798,23 @@ public class MainActivity extends Activity {
             }
         } catch (Exception ignored) {
         } finally {
+            if (logicLink != null) {
+                try { logicLink.close(); } catch (Exception ignored) {}
+            }
+            if (outStream != null) {
+                try { outStream.close(); } catch (Exception ignored) {}
+            }
             closeAoaAccessory();
         }
+    }
+
+    private static boolean matchesPartialMagic(byte[] buf, int off, int avail) {
+        if (avail <= 0) return false;
+        int n = Math.min(avail, PKT_MAGIC.length);
+        for (int i = 0; i < n; i++) {
+            if (buf[off + i] != PKT_MAGIC[i]) return false;
+        }
+        return true;
     }
 
     private void dispatchFrameToUi(final byte[] jpeg) {

@@ -436,6 +436,17 @@ def test_tab_key_goes_through_the_pages_from_left_to_right(window: Any) -> None:
     assert reached == [window._nav[p] for p in app_mod.PAGES]
 
 
+def test_live_language_switching_updates_all_10_languages(window: Any) -> None:
+    from openn3display import i18n
+
+    for code in i18n.VALID_LANGUAGES:
+        window._switch_language(code)
+        window.update()
+        assert window.cfg.language == code
+        assert window._nav["Analog"].text == i18n.tr("nav.Analog", code)
+    window._switch_language("de")
+
+
 def test_log_page_keeps_the_newest_lines(window: Any) -> None:
     window._logs.KEEP = 5
     for i in range(12):

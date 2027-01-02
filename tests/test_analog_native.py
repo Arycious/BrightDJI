@@ -206,7 +206,7 @@ def test_analog_scripts_match() -> None:
         assert (ROOT.parent / "prebuilt" / "analog" / script.name).read_bytes() == data
 
 
-@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "beam", "lcd", "bw5_v2", "cmd_reader", "mem_guard", "iq_pipeline", "vsync"])
+@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "beam", "lcd", "bw5_v2", "cmd_reader", "mem_guard", "iq_pipeline", "vsync", "field_clock"])
 def test_native_replay(tmp_path: Path, suite: str) -> None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
@@ -263,6 +263,8 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
         sources = [ROOT / "test_n3_vsync.c"]
     elif suite == "iq_pipeline":  # QUAD I/Q: coherent MRC weights (n3_mrc4_iq.h) + A55 IF LPF / FM detector (n3_iq_demod.h)
         sources = [sdr / "test_n3_iq_pipeline.c"]
+    elif suite == "field_clock":  # sample-clock field-end filter (n3_field_clock.h)
+        sources = [sdr / "test_n3_field_clock.c"]
     exe = tmp_path / f"test_{suite}.exe"
     # CI sets N3_TEST_CFLAGS (e.g. ASan/UBSan) on top of the default -O3.
     extra = os.environ.get("N3_TEST_CFLAGS", "").split()
@@ -605,7 +607,7 @@ prepare_live
 
 def test_guarded_attach_waits_for_a_healthy_stream(tmp_path: Path) -> None:
     launcher = (ROOT / "n3_analog_launcher.sh").read_text(encoding="utf-8")
-    functions = launcher[launcher.index("stream_healthy() {"):launcher.index("\nwait_glasses_stopped() {")]
+    functions = launcher[launcher.index("receiver_expected() {"):launcher.index("\nwait_glasses_stopped() {")]
     script = r"""
 set -eu
 RUN_DIR=.

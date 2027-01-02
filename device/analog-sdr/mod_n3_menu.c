@@ -32,6 +32,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +40,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -67,6 +69,28 @@
 #define ID_O4B_SWITCH_AN  0x424
 #define ID_O4B_PRESET_AN  0x425
 
+/* Native DJI Goggles N3 "Settings > Walksnail Avatar" menu IDs (bit 0x010 == 0!) */
+#define ID_AVATAR_MENU    0x440
+#define ID_AVATAR_START   0x441
+#define ID_AVATAR_BIND    0x442
+#define ID_AVATAR_CH      0x443
+#define ID_AVATAR_BW      0x444
+#define ID_AVATAR_PROF    0x445
+#define ID_AVATAR_LAT     0x446
+#define ID_AVATAR_PWR     0x447
+#define ID_AVATAR_FCC     0x448
+#define ID_AVATAR_STBY    0x449
+#define ID_AVATAR_REC     0x44A
+#define ID_AVATAR_HUD     0x44B
+#define ID_AVATAR_TEST    0x44C
+#define ID_AVATAR_LABEL   0x44D
+#define ID_AVATAR_CORR    0x44E
+#define ID_AVATAR_ACTION  0x44F
+#define ID_AVATAR_IMG_LBL 0x460
+#define ID_AVATAR_IMG     0x461
+#define ID_AVATAR_ASPECT  0x462
+#define ID_AVATAR_SHARP   0x463
+
 /* Row types, from DuThemedControlsMenuItemProvider_NewItem */
 enum { ROW_LABEL = 0x00, ROW_SWITCH = 0x02, ROW_LIST = 0x03, ROW_SUBMENU = 0x04, ROW_OPTIONS = 0x07,
        ROW_ACTION = 0x12 };
@@ -83,7 +107,11 @@ enum { ROW_LABEL = 0x00, ROW_SWITCH = 0x02, ROW_LIST = 0x03, ROW_SUBMENU = 0x04,
 #define PATH_MENU_LOG     "/data/local/tmp/odji/n3_menu.log"
 #define PATH_CHOICE_CONF  "/data/dji/analog/choice.conf"
 #define PATH_ANALOG_CONF  "/data/dji/analog/analog.conf"
+#define PATH_AVATAR_CONF  "/data/dji/analog/avatar.conf"
 #define PATH_OSD_CONF     "/data/dji/analog/osd.conf"
+#define PATH_BRIGHT_LOGO  "/data/dji/bright_boot_logo.jpg"
+#define PATH_BRIGHT_IDLE  "/data/dji/bright_idle_logo.jpg"
+#define PATH_CUSTOM_BG    "/data/dji/bright_custom_bg.jpg"
 #define PATH_O4B_CONF     "/data/local/tmp/odji/o4_race_boost.conf"
 #define PATH_O4B_DISABLE  "/data/local/tmp/odji/o4_race_boost.disable"
 
@@ -161,6 +189,20 @@ static uint64_t g_ds_vmt_status[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_stream[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_o4b_sw[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_o4b_pr[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_av_act[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_av_ch[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_av_bw[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_av_prof[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_av_lat[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_av_corr[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_av_pwr[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_av_fcc[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_av_stby[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_av_rec[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_av_hud[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_av_img[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_av_asp[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_av_shp[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_obj[VMT_DS_QWORDS];
 
 static int g_sel_band = 0; /* R */
@@ -512,6 +554,358 @@ static void set_o4b_preset_idx(void *obj, int idx)
     save_o4b_conf(preset, preset);
 }
 
+/* ---- Native Walksnail Avatar (AR9201 Mini 1S / V2 / Moonlight) Menu Callbacks ---- */
+static const uint16_t k_avatar_freqs[8] = { 5660, 5695, 5735, 5770, 5805, 5839, 5878, 5914 };
+static const char *k_avatar_bw_labels[3] = {
+    "25 Mbps (20 MHz Whoop)",
+    "50 Mbps (40 MHz Max HD)",
+    "Auto (25 / 50 Mbps)"
+};
+static const char *k_avatar_prof_labels[3] = {
+    "Whoop / Indoor (Flywheel)",
+    "Smart Auto (Hop + Rate)",
+    "Race Fixed"
+};
+static const char *k_avatar_lat_labels[3] = {
+    "Clean HD (720p60 Full HARQ)",
+    "Race Boost (720p60, ~25 ms)",
+    "Brechstange (720p100, ~20 ms)"
+};
+static const char *k_avatar_corr_labels[3] = {
+    "Dynamic 2D (LDPC + Ceiling)",
+    "Gentle (Conservative)",
+    "Fixed (Locked Rate)"
+};
+static const char *k_avatar_img_labels[4] = {
+    "Indoor Low-Light (1S Whoop)",
+    "Outdoor Dynamic (Foliage)",
+    "Race Crisp (Max Edge)",
+    "Raw Neutral (1:1)"
+};
+static const char *k_avatar_aspect_labels[2] = {
+    "16:9 (Walksnail Standard)",
+    "4:3 (Full Sensor FOV)"
+};
+static const char *k_avatar_sharp_labels[5] = {
+    "Auto (Follow Profile)",
+    "0 - Off",
+    "1 - Soft",
+    "2 - Crisp (720p->1080p)",
+    "3 - Max Edge Peaking"
+};
+static const uint16_t k_avatar_pwr_mw[5] = { 25, 200, 500, 700, 1200 };
+static const char *k_avatar_pwr_labels[5] = {
+    "25 mW (CE Safe)",
+    "200 mW (FCC)",
+    "500 mW (FCC)",
+    "700 mW (FCC)",
+    "1200 mW (FCC Max)"
+};
+
+static int get_av_fcc(void *obj) { (void)obj; return conf_get_int(PATH_AVATAR_CONF, "fcc_opt_in", 0) != 0; }
+static void set_av_fcc(void *obj, int val)
+{
+    (void)obj;
+    (void)mkdir("/data/dji/analog", 0755);
+    int on = val != 0;
+    (void)conf_set_int(PATH_AVATAR_CONF, "fcc_opt_in", on);
+    if (!on) {
+        int ch = conf_get_int(PATH_AVATAR_CONF, "channel", 6);
+        if (ch < 3 || ch > 6) (void)conf_set_int(PATH_AVATAR_CONF, "channel", 6);
+        if (conf_get_int(PATH_AVATAR_CONF, "tx_power_mw", 25) > 25)
+            (void)conf_set_int(PATH_AVATAR_CONF, "tx_power_mw", 25);
+    }
+}
+static int get_av_fcc_idx(void *obj) { return !get_av_fcc(obj); }
+static void set_av_fcc_idx(void *obj, int val) { set_av_fcc(obj, val == 0); }
+
+static int get_av_stby(void *obj) { (void)obj; return conf_get_int(PATH_AVATAR_CONF, "auto_standby", 1) != 0; }
+static void set_av_stby(void *obj, int val)
+{
+    (void)obj;
+    (void)mkdir("/data/dji/analog", 0755);
+    (void)conf_set_int(PATH_AVATAR_CONF, "auto_standby", val != 0);
+}
+static int get_av_stby_idx(void *obj) { return !get_av_stby(obj); }
+static void set_av_stby_idx(void *obj, int val) { set_av_stby(obj, val == 0); }
+
+static int get_av_rec(void *obj) { (void)obj; return conf_get_int(PATH_AVATAR_CONF, "takeoff_rec", 1) != 0; }
+static void set_av_rec(void *obj, int val)
+{
+    (void)obj;
+    (void)mkdir("/data/dji/analog", 0755);
+    (void)conf_set_int(PATH_AVATAR_CONF, "takeoff_rec", val != 0);
+}
+static int get_av_rec_idx(void *obj) { return !get_av_rec(obj); }
+static void set_av_rec_idx(void *obj, int val) { set_av_rec(obj, val == 0); }
+
+static int get_av_hud(void *obj) { (void)obj; return conf_get_int(PATH_AVATAR_CONF, "telemetry_bar", 1) != 0; }
+static void set_av_hud(void *obj, int val)
+{
+    (void)obj;
+    (void)mkdir("/data/dji/analog", 0755);
+    (void)conf_set_int(PATH_AVATAR_CONF, "telemetry_bar", val != 0);
+}
+static int get_av_hud_idx(void *obj) { return !get_av_hud(obj); }
+static void set_av_hud_idx(void *obj, int val) { set_av_hud(obj, val == 0); }
+
+static int ds_av_ch_size(void *self) { (void)self; return 8; }
+static void *ds_av_ch_name(void *self, int idx)
+{
+    (void)self;
+    if (idx < 0 || idx >= 8) idx = 5;
+    int ce_ok = (idx >= 2 && idx <= 5);
+    char buf[44];
+    snprintf(buf, sizeof buf, "Ch %d (%u MHz%s)", idx + 1, k_avatar_freqs[idx], ce_ok ? "" : " FCC");
+    return g_ew_str(buf);
+}
+static int get_av_ch(void *obj)
+{
+    (void)obj;
+    int ch = conf_get_int(PATH_AVATAR_CONF, "channel", 6);
+    if (ch < 1 || ch > 8) ch = 6;
+    return ch - 1;
+}
+static void set_av_ch(void *obj, int idx)
+{
+    (void)obj;
+    if (idx < 0 || idx >= 8) return;
+    int fcc = get_av_fcc(NULL);
+    if (!fcc && (idx < 2 || idx > 5)) idx = 5; /* clamp to CE CH6 5839 MHz unless FCC unlocked */
+    (void)mkdir("/data/dji/analog", 0755);
+    (void)conf_set_int(PATH_AVATAR_CONF, "channel", idx + 1);
+}
+
+static int ds_av_bw_size(void *self) { (void)self; return 3; }
+static void *ds_av_bw_name(void *self, int idx)
+{
+    (void)self;
+    if (idx < 0 || idx >= 3) idx = 0;
+    return g_ew_str(k_avatar_bw_labels[idx]);
+}
+static int get_av_bw(void *obj)
+{
+    (void)obj;
+    int v = conf_get_int(PATH_AVATAR_CONF, "bw_mode", 0);
+    return (v >= 0 && v < 3) ? v : 0;
+}
+static void set_av_bw(void *obj, int val)
+{
+    (void)obj;
+    if (val >= 0 && val < 3) {
+        (void)mkdir("/data/dji/analog", 0755);
+        (void)conf_set_int(PATH_AVATAR_CONF, "bw_mode", val);
+    }
+}
+
+static int ds_av_prof_size(void *self) { (void)self; return 3; }
+static void *ds_av_prof_name(void *self, int idx)
+{
+    (void)self;
+    if (idx < 0 || idx >= 3) idx = 0;
+    return g_ew_str(k_avatar_prof_labels[idx]);
+}
+static int get_av_prof(void *obj)
+{
+    (void)obj;
+    int v = conf_get_int(PATH_AVATAR_CONF, "profile", 0);
+    return (v >= 0 && v < 3) ? v : 0;
+}
+static void set_av_prof(void *obj, int val)
+{
+    (void)obj;
+    if (val >= 0 && val < 3) {
+        (void)mkdir("/data/dji/analog", 0755);
+        (void)conf_set_int(PATH_AVATAR_CONF, "profile", val);
+    }
+}
+
+static int ds_av_lat_size(void *self) { (void)self; return 3; }
+static void *ds_av_lat_name(void *self, int idx)
+{
+    (void)self;
+    if (idx < 0 || idx >= 3) idx = 1;
+    return g_ew_str(k_avatar_lat_labels[idx]);
+}
+static int get_av_lat(void *obj)
+{
+    (void)obj;
+    int v = conf_get_int(PATH_AVATAR_CONF, "latency_mode", 1);
+    return (v >= 0 && v < 3) ? v : 1;
+}
+static void set_av_lat(void *obj, int val)
+{
+    (void)obj;
+    if (val >= 0 && val < 3) {
+        (void)mkdir("/data/dji/analog", 0755);
+        (void)conf_set_int(PATH_AVATAR_CONF, "latency_mode", val);
+    }
+}
+
+static int ds_av_corr_size(void *self) { (void)self; return 3; }
+static void *ds_av_corr_name(void *self, int idx)
+{
+    (void)self;
+    if (idx < 0 || idx >= 3) idx = 0;
+    return g_ew_str(k_avatar_corr_labels[idx]);
+}
+static int get_av_corr(void *obj)
+{
+    (void)obj;
+    int v = conf_get_int(PATH_AVATAR_CONF, "corrector_mode", 0);
+    return (v >= 0 && v < 3) ? v : 0;
+}
+static void set_av_corr(void *obj, int val)
+{
+    (void)obj;
+    if (val >= 0 && val < 3) {
+        (void)mkdir("/data/dji/analog", 0755);
+        (void)conf_set_int(PATH_AVATAR_CONF, "corrector_mode", val);
+    }
+}
+
+static int ds_av_img_size(void *self) { (void)self; return 4; }
+static void *ds_av_img_name(void *self, int idx)
+{
+    (void)self;
+    if (idx < 0 || idx >= 4) idx = 0;
+    return g_ew_str(k_avatar_img_labels[idx]);
+}
+static int get_av_img(void *obj)
+{
+    (void)obj;
+    int v = conf_get_int(PATH_AVATAR_CONF, "img_profile", 0);
+    return (v >= 0 && v < 4) ? v : 0;
+}
+static void set_av_img(void *obj, int val)
+{
+    (void)obj;
+    if (val >= 0 && val < 4) {
+        (void)mkdir("/data/dji/analog", 0755);
+        (void)conf_set_int(PATH_AVATAR_CONF, "img_profile", val);
+    }
+}
+
+static int ds_av_asp_size(void *self) { (void)self; return 2; }
+static void *ds_av_asp_name(void *self, int idx)
+{
+    (void)self;
+    if (idx < 0 || idx >= 2) idx = 0;
+    return g_ew_str(k_avatar_aspect_labels[idx]);
+}
+static int get_av_asp(void *obj)
+{
+    (void)obj;
+    int v = conf_get_int(PATH_AVATAR_CONF, "aspect_mode", 0);
+    return (v >= 0 && v < 2) ? v : 0;
+}
+static void set_av_asp(void *obj, int val)
+{
+    (void)obj;
+    if (val >= 0 && val < 2) {
+        (void)mkdir("/data/dji/analog", 0755);
+        (void)conf_set_int(PATH_AVATAR_CONF, "aspect_mode", val);
+    }
+}
+
+static int ds_av_shp_size(void *self) { (void)self; return 5; }
+static void *ds_av_shp_name(void *self, int idx)
+{
+    (void)self;
+    if (idx < 0 || idx >= 5) idx = 0;
+    return g_ew_str(k_avatar_sharp_labels[idx]);
+}
+static int get_av_shp(void *obj)
+{
+    (void)obj;
+    int v = conf_get_int(PATH_AVATAR_CONF, "sharpness", 0);
+    return (v >= 0 && v < 5) ? v : 0;
+}
+static void set_av_shp(void *obj, int val)
+{
+    (void)obj;
+    if (val >= 0 && val < 5) {
+        (void)mkdir("/data/dji/analog", 0755);
+        (void)conf_set_int(PATH_AVATAR_CONF, "sharpness", val);
+    }
+}
+
+static int ds_av_pwr_size(void *self) { (void)self; return 5; }
+static void *ds_av_pwr_name(void *self, int idx)
+{
+    (void)self;
+    if (idx < 0 || idx >= 5) idx = 0;
+    return g_ew_str(k_avatar_pwr_labels[idx]);
+}
+static int get_av_pwr(void *obj)
+{
+    (void)obj;
+    int mw = conf_get_int(PATH_AVATAR_CONF, "tx_power_mw", 25);
+    for (int i = 4; i >= 0; --i) {
+        if (mw >= (int)k_avatar_pwr_mw[i]) return i;
+    }
+    return 0;
+}
+static void set_av_pwr(void *obj, int idx)
+{
+    (void)obj;
+    if (idx < 0 || idx >= 5) return;
+    if (!get_av_fcc(NULL) && idx > 0) idx = 0; /* CE cap at 25 mW */
+    (void)mkdir("/data/dji/analog", 0755);
+    (void)conf_set_int(PATH_AVATAR_CONF, "tx_power_mw", (int)k_avatar_pwr_mw[idx]);
+}
+
+static void *avatar_start_title(void)
+{
+    int idx = get_av_ch(NULL);
+    char buf[52];
+    snprintf(buf, sizeof buf, "Start Walksnail (Ch %d, %u MHz)", idx + 1, k_avatar_freqs[idx]);
+    return g_ew_str(buf);
+}
+
+static void start_avatar(void *obj, void *sender)
+{
+    (void)obj;
+    if (!press_taken(sender, "Starting Walksnail Avatar...", START_AGAIN_SEC)) return;
+    mlog("Settings > Walksnail Avatar > Start triggered!");
+    write_trigger("avatar_start\n");
+}
+
+static void bind_avatar(void *obj, void *sender)
+{
+    (void)obj;
+    if (!press_taken(sender, "Binding Mini 1S / Avatar VTX...", START_AGAIN_SEC)) return;
+    mlog("Settings > Walksnail Avatar > Bind VTX triggered!");
+    write_trigger("avatar_bind\n");
+}
+
+static void test_avatar(void *obj, void *sender)
+{
+    (void)obj;
+    if (!press_taken(sender, NULL, TEST_AGAIN_SEC)) return;
+    mlog("Settings > Walksnail Avatar > Test HEVC (6s) triggered!");
+    write_trigger("avatar_test 6\n");
+}
+
+static int g_sel_av_act = 0;
+static int ds_av_act_size(void *self) { (void)self; return 4; }
+static void *ds_av_act_name(void *self, int idx)
+{
+    (void)self;
+    if (idx == 1) return avatar_start_title();
+    if (idx == 2) return g_ew_str("Bind Mini 1S / Avatar VTX");
+    if (idx == 3) return g_ew_str("Test HEVC + OSD (6 s)");
+    return g_ew_str("Off (Digital O4)");
+}
+static int get_av_act(void *obj) { (void)obj; return g_sel_av_act; }
+static void set_av_act(void *obj, int val)
+{
+    if (val == 1) start_avatar(obj, NULL);
+    else if (val == 2) bind_avatar(obj, NULL);
+    else if (val == 3) test_avatar(obj, NULL);
+    g_sel_av_act = 0;
+}
+
 static void *make_ds(uint64_t *dst_vmt, void *fn_size, void *fn_name)
 {
     memcpy(dst_vmt, g_vmt_selds, sizeof(uint64_t) * VMT_DS_QWORDS);
@@ -560,6 +954,34 @@ static const struct {
       (void *)get_o4b_preset_idx, (void *)set_o4b_preset_idx },
     { ID_O4B_PRESET_AN, "Race Boost Mode", g_ds_vmt_o4b_pr, (void *)ds_o4b_preset_size, (void *)ds_o4b_preset_name,
       (void *)get_o4b_preset_idx, (void *)set_o4b_preset_idx },
+    { ID_AVATAR_ACTION, "Walksnail Action", g_ds_vmt_av_act, (void *)ds_av_act_size, (void *)ds_av_act_name,
+      (void *)get_av_act, (void *)set_av_act },
+    { ID_AVATAR_CH, "Channel", g_ds_vmt_av_ch, (void *)ds_av_ch_size, (void *)ds_av_ch_name,
+      (void *)get_av_ch, (void *)set_av_ch },
+    { ID_AVATAR_BW, "Bandwidth / Rate", g_ds_vmt_av_bw, (void *)ds_av_bw_size, (void *)ds_av_bw_name,
+      (void *)get_av_bw, (void *)set_av_bw },
+    { ID_AVATAR_PROF, "Flight Profile", g_ds_vmt_av_prof, (void *)ds_av_prof_size, (void *)ds_av_prof_name,
+      (void *)get_av_prof, (void *)set_av_prof },
+    { ID_AVATAR_LAT, "Latency Mode", g_ds_vmt_av_lat, (void *)ds_av_lat_size, (void *)ds_av_lat_name,
+      (void *)get_av_lat, (void *)set_av_lat },
+    { ID_AVATAR_CORR, "Rate Corrector", g_ds_vmt_av_corr, (void *)ds_av_corr_size, (void *)ds_av_corr_name,
+      (void *)get_av_corr, (void *)set_av_corr },
+    { ID_AVATAR_IMG, "Image & Encoder", g_ds_vmt_av_img, (void *)ds_av_img_size, (void *)ds_av_img_name,
+      (void *)get_av_img, (void *)set_av_img },
+    { ID_AVATAR_ASPECT, "Aspect Ratio", g_ds_vmt_av_asp, (void *)ds_av_asp_size, (void *)ds_av_asp_name,
+      (void *)get_av_asp, (void *)set_av_asp },
+    { ID_AVATAR_SHARP, "CAS Sharpness", g_ds_vmt_av_shp, (void *)ds_av_shp_size, (void *)ds_av_shp_name,
+      (void *)get_av_shp, (void *)set_av_shp },
+    { ID_AVATAR_PWR, "TX Power", g_ds_vmt_av_pwr, (void *)ds_av_pwr_size, (void *)ds_av_pwr_name,
+      (void *)get_av_pwr, (void *)set_av_pwr },
+    { ID_AVATAR_FCC, "FCC Mode (8 Ch)", g_ds_vmt_av_fcc, (void *)ds_status_size, (void *)ds_status_name,
+      (void *)get_av_fcc_idx, (void *)set_av_fcc_idx },
+    { ID_AVATAR_STBY, "Auto-Standby (1S)", g_ds_vmt_av_stby, (void *)ds_status_size, (void *)ds_status_name,
+      (void *)get_av_stby_idx, (void *)set_av_stby_idx },
+    { ID_AVATAR_REC, "Takeoff DVR", g_ds_vmt_av_rec, (void *)ds_status_size, (void *)ds_status_name,
+      (void *)get_av_rec_idx, (void *)set_av_rec_idx },
+    { ID_AVATAR_HUD, "Telemetry Bar", g_ds_vmt_av_hud, (void *)ds_status_size, (void *)ds_status_name,
+      (void *)get_av_hud_idx, (void *)set_av_hud_idx },
 };
 
 static void *insert_item_at(void *menu, const char *title, int id, int32_t ins_idx)
@@ -717,6 +1139,46 @@ static void hook_define_menu(void *tree)
         add_list(sub_analog, "Race Mode Boost", ID_O4B_SWITCH_AN);
     add_list(sub_analog, "Race Boost Mode", ID_O4B_PRESET_AN);
     mlog("Appended native Settings > Analog menu with O4 Race Mode Boost!");
+
+    /* Native Settings > Walksnail Avatar submenu (world's first N3 internal Sparrow2 Walksnail!) */
+    if (!menu_has_item(settings_menu, ID_AVATAR_MENU)) {
+        void *item_av = g_add_item2(settings_menu, g_ew_str("Walksnail Avatar"), ID_AVATAR_MENU);
+        if (item_av) {
+            void *sub_av = g_add_submenu(item_av, g_ew_str("Walksnail Avatar"), g_vmt_level3, g_ew_str("Walksnail Avatar"));
+            if (sub_av) {
+                if (g_action4) {
+                    g_add_item2(sub_av, g_ew_str("Start Walksnail"), ID_AVATAR_START);
+                    g_add_item2(sub_av, g_ew_str("Bind Mini 1S / VTX"), ID_AVATAR_BIND);
+                } else {
+                    add_list(sub_av, "Walksnail Action", ID_AVATAR_ACTION);
+                }
+                add_list(sub_av, "Channel", ID_AVATAR_CH);
+                add_list(sub_av, "Bandwidth / Rate", ID_AVATAR_BW);
+                add_list(sub_av, "Flight Profile", ID_AVATAR_PROF);
+                add_list(sub_av, "Latency Mode", ID_AVATAR_LAT);
+                add_list(sub_av, "Rate Corrector", ID_AVATAR_CORR);
+                if (g_label4) g_add_item2(sub_av, g_ew_str("Picture & Encoder"), ID_AVATAR_IMG_LBL);
+                add_list(sub_av, "Image & Encoder", ID_AVATAR_IMG);
+                add_list(sub_av, "Aspect Ratio", ID_AVATAR_ASPECT);
+                add_list(sub_av, "CAS Sharpness", ID_AVATAR_SHARP);
+                if (g_label4) g_add_item2(sub_av, g_ew_str("Power, Safety & DVR"), ID_AVATAR_LABEL);
+                add_list(sub_av, "TX Power", ID_AVATAR_PWR);
+                if (g_switch4) {
+                    g_add_item2(sub_av, g_ew_str("Auto-Standby (1S)"), ID_AVATAR_STBY);
+                    g_add_item2(sub_av, g_ew_str("FCC Mode (8 Ch)"), ID_AVATAR_FCC);
+                    g_add_item2(sub_av, g_ew_str("Takeoff DVR"), ID_AVATAR_REC);
+                    g_add_item2(sub_av, g_ew_str("Telemetry Bar"), ID_AVATAR_HUD);
+                } else {
+                    add_list(sub_av, "Auto-Standby (1S)", ID_AVATAR_STBY);
+                    add_list(sub_av, "FCC Mode (8 Ch)", ID_AVATAR_FCC);
+                    add_list(sub_av, "Takeoff DVR", ID_AVATAR_REC);
+                    add_list(sub_av, "Telemetry Bar", ID_AVATAR_HUD);
+                }
+                if (g_action4) g_add_item2(sub_av, g_ew_str("Test HEVC + OSD"), ID_AVATAR_TEST);
+                mlog("Appended native Settings > Walksnail Avatar submenu!");
+            }
+        }
+    }
 }
 
 static void *hook_menu_item_data(void *coll, int id)
@@ -746,6 +1208,38 @@ static void *hook_menu_item_data(void *coll, int id)
     if (id == ID_ANALOG_STREAM && g_switch4) {
         ew_ref_t ref = { make_obj(), (void *)get_stream, (void *)set_stream };
         return g_switch4(coll, g_ew_str("Stream screen"), ROW_SWITCH, &ref, NULL, NULL);
+    }
+    if (id == ID_AVATAR_MENU)
+        return g_submenu3(coll, g_ew_str("Walksnail Avatar"), ROW_SUBMENU, NULL);
+    if (id == ID_AVATAR_START && g_action4)
+        return g_action4(coll, avatar_start_title(), ROW_ACTION, NULL, make_obj(), (void *)start_avatar);
+    if (id == ID_AVATAR_BIND && g_action4)
+        return g_action4(coll, g_ew_str("Bind Mini 1S / Avatar VTX"), ROW_ACTION, NULL, make_obj(), (void *)bind_avatar);
+    if (id == ID_AVATAR_TEST && g_action4)
+        return g_action4(coll, g_ew_str("Test HEVC + OSD (6 s)"), ROW_ACTION, NULL, make_obj(), (void *)test_avatar);
+    if (id == ID_AVATAR_IMG_LBL && g_label4) {
+        ew_ref_t ref = { make_obj(), (void *)get_no_text, NULL };
+        return g_label4(coll, g_ew_str("Picture & Encoder"), ROW_LABEL, &ref, NULL, NULL);
+    }
+    if (id == ID_AVATAR_LABEL && g_label4) {
+        ew_ref_t ref = { make_obj(), (void *)get_no_text, NULL };
+        return g_label4(coll, g_ew_str("Power, Safety & DVR"), ROW_LABEL, &ref, NULL, NULL);
+    }
+    if (id == ID_AVATAR_FCC && g_switch4) {
+        ew_ref_t ref = { make_obj(), (void *)get_av_fcc, (void *)set_av_fcc };
+        return g_switch4(coll, g_ew_str("FCC Mode (8 Ch)"), ROW_SWITCH, &ref, NULL, NULL);
+    }
+    if (id == ID_AVATAR_STBY && g_switch4) {
+        ew_ref_t ref = { make_obj(), (void *)get_av_stby, (void *)set_av_stby };
+        return g_switch4(coll, g_ew_str("Auto-Standby (1S)"), ROW_SWITCH, &ref, NULL, NULL);
+    }
+    if (id == ID_AVATAR_REC && g_switch4) {
+        ew_ref_t ref = { make_obj(), (void *)get_av_rec, (void *)set_av_rec };
+        return g_switch4(coll, g_ew_str("Takeoff DVR"), ROW_SWITCH, &ref, NULL, NULL);
+    }
+    if (id == ID_AVATAR_HUD && g_switch4) {
+        ew_ref_t ref = { make_obj(), (void *)get_av_hud, (void *)set_av_hud };
+        return g_switch4(coll, g_ew_str("Telemetry Bar"), ROW_SWITCH, &ref, NULL, NULL);
     }
     for (size_t i = 0; i < sizeof k_lists / sizeof k_lists[0]; i++) {
         if ((id & ~ID_OPTIONS) != k_lists[i].id) continue;
@@ -911,3 +1405,5 @@ static void mod_n3_menu_init(void)
     }
     mlog("mod_n3_menu initialized cleanly!");
 }
+
+#include "n3_logo_redirect.h"

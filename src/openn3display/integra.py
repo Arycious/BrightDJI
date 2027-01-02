@@ -88,12 +88,18 @@ def is_integra_or_g2_device_id(dev_id: str) -> bool:
 
 
 def guard_block_n3_operation_on_integra(dev_id: str, op_name: str) -> tuple[bool, str]:
-    """Fail-closed brick-safety guard blocking N3-only operations on Integra / Goggles 2."""
+    """Fail-closed brick-safety guard blocking N3-only operations on Integra, Goggles 2, Goggles 3 & V2."""
     if is_integra_or_g2_device_id(dev_id):
         return False, (
             f"BRICK-SAFETY BLOCK: '{op_name}' ist nur für DJI Goggles N3 (e3t_zv300) zulässig, "
             f"nicht für {dev_id} (Goggles Integra/2 haben keine Recovery-Partition). "
-            "Nutze für die Integra ausschließlich die sicheren HaloOS-Funktionen im OSD-Tab."
+            "Nutze für die Integra ausschließlich die sicheren HaloOS-Funktionen im Multi-Brillen-Tab."
+        )
+    norm = (dev_id or "").strip().lower()
+    if norm and norm not in ("e3t_zv300", "e3t_zv300_a"):
+        return False, (
+            f"BRICK-SAFETY BLOCK: '{op_name}' ist nur für DJI Goggles N3 (e3t_zv300) zulässig, "
+            f"nicht für '{dev_id}'. Vorgang ohne Schreibzugriff gestoppt."
         )
     return True, ""
 

@@ -207,6 +207,7 @@ static void menu_tiles(void)
     CHECK(menu_rows(MP_RECEIVER) == 4 && menu_tile(MP_RECEIVER, 0, 0) == SET_ANTENNA && menu_tile(MP_RECEIVER, 0, 1) == SET_DECODER);
     CHECK(menu_tile(MP_RECEIVER, 1, 0) == SET_AUTOLEVEL && menu_tile(MP_RECEIVER, 1, 1) == SET_VSIGN);
     CHECK(menu_tile(MP_RECEIVER, 2, 0) == SET_RF_BW && menu_cols(MP_RECEIVER, 2) == 1);
+    CHECK(menu_tile(MP_RECEIVER, 3, 0) == TILE_BACK && menu_tile(MP_RECEIVER, 3, 1) == SET_STICK);
     CHECK(menu_rows(MP_ASK_SCAN) == 1 && menu_tile(MP_ASK_SCAN, 0, 0) == TILE_STAY && menu_tile(MP_ASK_SCAN, 0, 1) == TILE_YES);
     CHECK(menu_rows(MP_CHANNEL) == 0 && menu_rows(MP_CLIPS) == 0 && menu_rows(MP_LOADING) == 0);
 
@@ -297,7 +298,7 @@ static void menu_groups(void)
         CHECK(tile(&by_tile) == TILE_BACK);
         CHECK(act(&by_tile, MK_OK, 11 * S) == ACT_NONE && by_tile.page == key.page && tile(&by_tile) == tile(&key));
     }
-    /* Receiver: the Bandwidth row holds one tile */
+    /* Receiver: the Bandwidth row holds one full-width tile; 5D Stick sits beside Back on row 3 */
     m = at_page(MP_RECEIVER);
     menu_key(&m, MK_DOWN, 11 * S);
     menu_key(&m, MK_RIGHT, 11 * S);
@@ -307,6 +308,10 @@ static void menu_groups(void)
     menu_key(&m, MK_LEFT, 11 * S);
     menu_key(&m, MK_RIGHT, 11 * S);
     CHECK(tile(&m) == SET_RF_BW);
+    menu_key(&m, MK_DOWN, 11 * S);
+    CHECK(tile(&m) == TILE_BACK && m.col == 0);
+    menu_key(&m, MK_RIGHT, 11 * S);
+    CHECK(tile(&m) == SET_STICK && m.col == 1);
     /* the group's own page opens on its first tile */
     m = at_page(MP_FILTERS);
     CHECK(m.row == 0 && m.col == 0);
@@ -1300,6 +1305,7 @@ static void draw_help(void)
         [SET_BRIGHTNESS] = { "-20", "0", "+20" }, [SET_CONTRAST] = { "-20", "0", "+20" }, [SET_GAMMA] = { "-5", "0" },
         [SET_LOW_LATENCY] = { "Off", "Standard", "Ultra", "CRT" },
         [SET_ANALOG_BOOST] = { "Balanced", "Race LL", "Crisp HQ", "Weak DX", "CRT Race" },
+        [SET_STICK] = { "Normal", "Vertical", "180 deg" },
     };
     static const menu_page_t pages[] = { MP_MORE, MP_PICTURE, MP_FILTERS, MP_RECEIVER };
     for (unsigned p = 0; p < sizeof pages / sizeof pages[0]; p++)

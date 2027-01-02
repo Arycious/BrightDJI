@@ -600,6 +600,15 @@ line keeps its field count. No `pal/` line, no eight-strip case and no radio-sid
 Linux, where the decoder before this change (`9f0dbc8`) gives all 3,273 lines of the Windows table. `scale.geom` leaves
 out the new `hlinear` field, so `expected_disp.txt` did not change.
 
+### 11.4 PAL cold-start IF-LPF colour burst lock (2026-12-26)
+
+On Sparrow2's IF low-pass filter, PAL's 4.43 MHz colour subcarrier burst is attenuated to ~20-25 % (`norm` below the
+0.26 turn-on threshold), keeping real PAL FPV cameras monochrome at cold start. `cvbs_line_chroma_ref()` (`cvbs_line.c`)
+now also enables colour in `CVBS_PAL` down to `norm > 0.18f` when both steady inter-line burst agreement (`steady`) and
+strong phase coherence (`coh > 0.70f`) hold. Across the full 3,200-case `golden_sdr` decoder matrix, only the three
+pixel stages of `pal/cpm8` (`dec.field`, `dec.native`, `dec.canvas`, all keeping 14 fields and identical `dec.stats`)
+moved; all 3,197 other decoder lines (including every `s13` monochrome and `ntsc/` case) are bit-for-bit unchanged.
+
 ## 12. Commits
 
 `git log --oneline origin/main..HEAD` before this report's own commit (the report is the next commit on the branch):

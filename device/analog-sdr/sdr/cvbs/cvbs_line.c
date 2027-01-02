@@ -286,7 +286,15 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
     const int8_t *b1 = (const int8_t *)v->buf + rs, *b2 = (const int8_t *)v->buf;
     m_copy8(sc->fm, b1, (uint32_t)n1);
     if (n1 < nin) m_copy8(sc->fm + n1, b2, (uint32_t)(nin - n1));
-    a->nclk = repair_phase(sc->fm, nin, (int)span);
+    int s0, s1;
+    a->nclk = repair_phase_burst(sc->fm, nin, (int)span, &s0, &s1, &a->stray);
+    a->beat0 = a->beat1 = 0;
+    if (s1 - s0 > 0 && s1 - s0 <= BEAT_MAX) {
+        const int j0 = (int)((s0 - 8 + (double)i0 - pos0) / pp), j1 = (int)((s1 + 8 + (double)i0 - pos0) / pp) + 1;
+        a->beat0 = j0 < PXO ? PXO : j0;
+        a->beat1 = j1 > PXO + CVBS_W ? PXO + CVBS_W : j1;
+        if (a->beat1 < a->beat0) a->beat1 = a->beat0;
+    }
     /* A missing sync alone never hides picture. Detect digital silence
      * or near-random full-scale noise across the entire active line. */
     if (d->lost[lam & (NAL - 1)]) {
@@ -505,7 +513,11 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
     const int steady = d->agree > (d->color_on ? AGREE_HOLD : AGREE_ON) &&
                        d->agree - AGREE_CHANCE > (d->color_on ? 2.0f : 3.0f) * (d->agree_n - AGREE_CHANCE);
     if (!d->color_on) {
-        if (norm > 0.26f && (steady || (coh > 0.62f && d->ref_mag > 2.6f * d->porch_amp))) d->color_on = 1;
+        /* Real PAL FPV cameras often transmit 20-25% colour burst at cold start (below 0.26):
+         * allow PAL colour lock down to 0.18 when both steady inter-line agreement and high
+         * phase coherence (> 0.70) prove a genuine subcarrier burst rather than noise. */
+        if ((norm > 0.26f && (steady || (coh > 0.62f && d->ref_mag > 2.6f * d->porch_amp))) ||
+            (S->id == CVBS_PAL && norm > 0.18f && steady && coh > 0.70f)) d->color_on = 1;
     } else if (norm < 0.08f || rmag < 1e-6f ||
                (!steady && (d->ref_mag < 1.7f * d->porch_amp || (coh < 0.22f && d->agree < 0.6f)))) {
         d->color_on = 0;
@@ -651,6 +663,23 @@ int cvbs_despike_line(const cvbs_t *d, int64_t lam, float blank, int color, cons
         if (color)
             out[j] -= b0 * m2 + b1 * (u[j - 1] + w[j - 1] + u[j + 1] + w[j + 1]) + b2 * (u[j - 2] + w[j - 2] + u[j + 2] + w[j + 2]);
     }
+    return 1;
+}
+
+/* Draw the stretch of a line that a DC jump broke (beat0, beat1) as the comb models it from its neighbours, like the
+ * despiker: their luma and, in colour, their chroma turned over. A neighbour that is missing or broken there too is
+ * left out; with neither, the line stays. */
+static int mend_beat(const cvbs_t *d, const cvbs_aline_t *a, const cvbs_aline_t *u, const cvbs_aline_t *w, int color, float *out)
+{
+    const int j0 = a->beat0, j1 = a->beat1;
+    if (u && (u->bbad || (u->beat0 < j1 && u->beat1 > j0))) u = 0;
+    if (w && (w->bbad || (w->beat0 < j1 && w->beat1 > j0))) w = 0;
+    if (!u && !w) return 0;
+    const float *p = u ? u->px : w->px, *q = w ? w->px : u->px;
+    const float b0 = color ? d->bp[0] : 0.0f, b1 = color ? d->bp[1] : 0.0f, b2 = color ? d->bp[2] : 0.0f;
+    for (int j = 0; j < PX_N; j++) out[j] = a->px[j];
+    for (int j = j0; j < j1; j++)
+        out[j] = (0.5f - b0) * (p[j] + q[j]) - b1 * (p[j - 1] + q[j - 1] + p[j + 1] + q[j + 1]) - b2 * (p[j - 2] + q[j - 2] + p[j + 2] + q[j + 2]);
     return 1;
 }
 

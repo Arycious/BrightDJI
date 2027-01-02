@@ -191,9 +191,10 @@ def test_latency_is_field_arrival_to_push() -> None:
     assert "n3_lat_capture_us(cap_us, now_us())" in commit
     assert commit.index("n3_lat_capture_us(") < commit.index("sl->ts_us = t;") < commit.index("g_shm->frame_ts_us  = t;")
     worker = _function(DAEMON, "demod_worker_main")
-    # the arrival is looked up before the commit and handed to it; arr2buf_us keeps the same origin
+    # the arrival is looked up, filtered through n3_field_end (sample-clock timing), and handed to commit
     arr = worker.index("const u64 arr = (!late && step_need) ? bb_arrival_us(step_need) : 0ULL;")
-    assert arr < worker.index("++g_shm_seq_counter, 1, NULL, 0u, arr);") < worker.index("p_arr_us += r1 - arr;")
+    field_end = worker.index("const u64 field_end = n3_field_end(&field_clock, step_need, arr, g_cv_fs);")
+    assert arr < field_end < worker.index("++g_shm_seq_counter, 1, NULL, 0u, field_end);") < worker.index("p_arr_us += r1 - arr;")
     assert "shm3_commit(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score, sflags, hud_meta, cap_us);" in DAEMON
     assert "shm3_commit(slot, mode, freq_mhz, sig_db, ant_sel, hsync_score, 0u, 0u, 0ULL);" in DAEMON  # UI screens
     main = _function(DISP, "main")
@@ -243,7 +244,8 @@ def test_new_settings_defaults_and_conf_version_stays() -> None:
     init = _function(DISP, "input_init")
     assert "ic->brightness = ic->contrast = ic->gamma = 0;" in init and "ic->sharpness = 0;" in init
     assert "ic->despike = MENU_DESPIKE_DEFAULT;" in init and "ic->mono_comb = MENU_MONO_COMB_DEFAULT;" in init
-    assert "send_picture_tuning(ic);" in _function(DISP, "load_and_apply_analog_conf")
+    assert "send_receiver_settings(ic);" in _function(DISP, "load_and_apply_analog_conf")
+    assert "send_picture_tuning(ic);" in _function(DISP, "send_receiver_settings")
     tuning = _function(DISP, "send_picture_tuning")
     assert "if (ic->despike != MENU_DESPIKE_DEFAULT)" in tuning
     assert "if (ic->mono_comb != MENU_MONO_COMB_DEFAULT)" in tuning
@@ -279,7 +281,7 @@ static const char k_band_names[5] = { 'R', 'F', 'E', 'B', 'A' };
 static const char *k_ant_names[ANT_MODES] = { "AUTO", "ANT2", "ANT3", "DUAL", "QUAD" };
 static const char *k_ant_cmds[ANT_MODES] = { "set-antenna auto\n", "set-antenna ant2\n", "set-antenna ant3\n",
                                              "set-antenna dual\n", "set-antenna quad\n" };
-static int dvr_mode;
+static int dvr_mode, g_stick_invert;
 typedef struct {
     int band_idx, ch_idx, std_mode, fast_bw, preset, auto_level, ant_mode, vsign_pos, aspect_16_9, show_osd;
     int saturation, brightness, contrast, gamma, sharpness, despike, mono_comb;
@@ -293,6 +295,7 @@ static void send_analog_cmd(const char *path, const char *line)
     (void)path;
     strncat(sent, line, sizeof sent - strlen(sent) - 1);
 }
+static void note_analog_conf_stat(void) {}
 @FUNCTIONS@
 static int failures;
 #define CHECK(x) do { if (!(x)) { failures++; printf("line %d: %s\n", __LINE__, #x); } } while (0)
@@ -470,6 +473,15 @@ int main(void)
     picture_adj_text(t, sizeof t, 0);   CHECK(!strcmp(t, "0"));
     picture_adj_text(t, sizeof t, 5);   CHECK(!strcmp(t, "+5"));
     picture_adj_text(t, sizeof t, -20); CHECK(!strcmp(t, "-20"));
+    /* 5D joystick axis compensation (issue #75): defaults to 0, optional stick_invert=1|2 persisted when non-zero */
+    g_stick_invert = 2;
+    ic = fresh();
+    save_analog_conf(&ic);
+    g_stick_invert = 0;
+    back = fresh();
+    load_and_apply_analog_conf(&back, 0, 0);
+    CHECK(g_stick_invert == 2);
+    g_stick_invert = 0;
     remove(ANALOG_CONF_PATH);
     printf("%d failures\n", failures);
     return failures != 0;
@@ -490,8 +502,8 @@ def conf_harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
                                           "MENU_WEAK_ADAPT_DEFAULT", "MENU_RF_BW_DEFAULT"))
     defines += "\n" + re.search(r"^enum \{ LOW_LATENCY_OFF.*$", MENU, re.M)[0]
     functions = "\n\n".join(_function(DISP, n) for n in (
-        "picture_adj_load", "picture_adj_step", "picture_adj_text", "send_picture_tuning", "save_analog_conf",
-        "load_and_apply_analog_conf"))
+        "picture_adj_load", "picture_adj_step", "picture_adj_text", "send_picture_tuning", "send_receiver_settings",
+        "save_analog_conf", "load_and_apply_analog_conf"))
     work = tmp_path_factory.mktemp("conf")
     src = work / "conf_harness.c"
     src.write_text(HARNESS.replace("@DEFINES@", defines).replace("@FUNCTIONS@", functions), encoding="utf-8")

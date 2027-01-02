@@ -18,13 +18,16 @@ import pytest
 
 from openn3display.bundle import ANALOG_FILES, SUMS_NAME
 from openn3display.elf_validate import validate_bytes, validate_executable_bytes
+from openn3display.walksnail import AVATAR_BUNDLE_FILES
 
 REPO = Path(__file__).resolve().parents[1]
 PREBUILT = REPO / "device" / "prebuilt"
 ANALOG = PREBUILT / "analog"
+AVATAR = PREBUILT / "avatar"
 SENDER = REPO / "host" / "dxgi-nvenc-sender"
 SCRIPTS = REPO / "device" / "analog-sdr"
-LISTS = (PREBUILT, ANALOG, SENDER)
+AVATAR_SCRIPTS = REPO / "device" / "avatar-ofdm"
+LISTS = (PREBUILT, ANALOG, AVATAR, SENDER)
 # Source files kept next to the sender binary; everything else in that folder ships.
 SENDER_SOURCES = {"build.ps1", "n3_dxgi_nvenc.cpp", "nvEncodeAPI.h", "nvenc_api_ver.h"}
 # build_userspace.ps1 strips these four with llvm-strip (docs/AGENT_KT.md section 5).
@@ -56,14 +59,22 @@ def test_checksum_lists_are_well_formed_and_name_each_file_once(folder: Path) ->
         assert hashlib.sha256((folder / name).read_bytes()).hexdigest() == sha, name
 
 
-@pytest.mark.parametrize("folder", (PREBUILT, ANALOG), ids=("prebuilt", "prebuilt/analog"))
+@pytest.mark.parametrize("folder", (PREBUILT, ANALOG, AVATAR), ids=("prebuilt", "prebuilt/analog", "prebuilt/avatar"))
 def test_every_prebuilt_file_is_in_its_checksum_list(folder: Path) -> None:
     listed = {name for _sha, name in _entries(folder)}
     assert sorted(_files(folder) - listed) == [], f"files in {folder} that {SUMS_NAME} does not list"
 
 
 def test_prebuilt_has_no_unexpected_subfolders() -> None:
-    assert sorted(p.name for p in PREBUILT.iterdir() if p.is_dir()) == ["analog"]
+    assert sorted(p.name for p in PREBUILT.iterdir() if p.is_dir()) == ["analog", "avatar"]
+
+
+def test_the_avatar_list_matches_what_walksnail_pushes() -> None:
+    listed = [name for _sha, name in _entries(AVATAR)]
+    assert sorted(listed) == sorted(AVATAR_BUNDLE_FILES)
+    assert _files(AVATAR) == set(AVATAR_BUNDLE_FILES)
+    for sh_name in ("s2_avatar_rf_switch.sh", "n3_avatar_launcher.sh"):
+        assert (AVATAR / sh_name).read_bytes() == (AVATAR_SCRIPTS / sh_name).read_bytes()
 
 
 def test_every_sender_binary_is_in_its_checksum_list() -> None:
@@ -115,14 +126,22 @@ def _section_names(data: bytes) -> set[str]:
 
 
 def _prebuilt_elves() -> list[Path]:
-    return sorted(p for folder in (PREBUILT, ANALOG) for p in folder.iterdir()
+    return sorted(p for folder in (PREBUILT, ANALOG, AVATAR) for p in folder.iterdir()
                   if p.is_file() and p.read_bytes()[:4] == b"\x7fELF")
 
 
 def test_every_prebuilt_elf_is_for_the_goggles() -> None:
     """An x86 host build committed by mistake would pass the checksum check and fail only on the goggles."""
     elves = _prebuilt_elves()
-    assert {p.name for p in elves} >= {"n3_video0_rx", "s2_sdr_daemon", "n3_analog_disp", "n3_lk_load", "mod_n3_menu.so"}
+    assert {p.name for p in elves} >= {
+        "n3_video0_rx",
+        "s2_sdr_daemon",
+        "n3_analog_disp",
+        "n3_lk_load",
+        "mod_n3_menu.so",
+        "n3_avatar_daemon",
+        "n3_avatar_disp",
+    }
     for p in elves:
         data = p.read_bytes()
         if p.suffix == ".so":

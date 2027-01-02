@@ -54,6 +54,8 @@
 #define PATH_DISP_STOP    "/data/local/tmp/odji/disp_stop"
 #define RF_POPUP_PATH     "/data/local/tmp/odji/rf-popup.txt" /* STATE|PCT|LINE1|LINE2 */
 #define DAEMON_PID_PATH   "/data/local/tmp/odji/sdr_daemon.pid"
+#define RX_STATE_PATH     "/data/local/tmp/odji/rx_state" /* n3_analog_launcher.sh, receiver_watch() */
+#define DAEMON_READY_PATH "/data/local/tmp/odji/sdr_daemon.ready" /* made anew by each receiver: from then on it reads analog.cmd */
 #define VENDOR_STAMP_PATH "/vendor/odji_analog.stamp"
 #define DATA_STAMP_PATH "/data/dji/analog/analog.stamp"
 #define WAIT_DAEMON_GRACE_US 3000000ULL /* the receiver may still be starting */
@@ -255,6 +257,7 @@ static inline uint8x16_t matrix_row(uint8x16_t a, uint8x16_t b, uint8x16_t c,
     return vaddq_u8(vrshrn_high_n_u16(vrshrn_n_u16(lo, 8), hi, 8), vdupq_n_u8(offset));
 }
 
+#include "n3_log_pipe.h"
 #include "n3_shm.h"
 #include "n3_overlay_yuv.h"
 #include "n3_ui_draw.h"
@@ -864,6 +867,9 @@ static int next_surface(uint32_t frames)
 #include "n3_crt.h"
 static beam_state beam;
 static n3_crt_state crt = { .front_slot = -1, .last_unpinned = -1 };
+static n3_crt_pacer crt_pacer;
+static uint32_t crt_strip0_gen;
+static uint64_t crt_strip0_done_us;
 
 /* Clean-code helpers for CRT front-buffer lifecycle (main display thread only). */
 static void crt_prepare_mono_uv(uint8_t *dst, int mono_fast)
@@ -878,6 +884,9 @@ static void crt_prepare_mono_uv(uint8_t *dst, int mono_fast)
 static void crt_unpin_reset(yuv_stage_t *st)
 {
     if (n3_crt_is_pinned(&crt)) n3_crt_unpin(&crt);
+    n3_crt_pacer_pause(&crt_pacer);
+    crt_strip0_gen = 0;
+    crt_strip0_done_us = 0;
     g_mono_uv_skip = 0;
     if (st) { st->gen = 0; st->done_y = 0; }
 }
@@ -1337,6 +1346,43 @@ static int wait_daemon_gone(const char *pid_path)
     return pid > 0 && kill(pid, 0) != 0 && errno == ESRCH;
 }
 
+/* Whether the launcher starts a receiver again that ended: RX_NOBODY in a session of the PC. */
+typedef enum { RX_NOBODY, RX_WATCHED, RX_RESTARTING, RX_STOPPED } rx_state;
+static rx_state rx_state_read(const char *path)
+{
+    char text[16];
+    read_tail(path, text, sizeof text);
+    return !strncmp(text, "watched", 7) ? RX_WATCHED : !strncmp(text, "restarting", 10) ? RX_RESTARTING
+         : !strncmp(text, "stopped", 7) ? RX_STOPPED : RX_NOBODY;
+}
+
+/* Which receiver runs, by the file each one makes when it begins to read analog.cmd. */
+typedef struct {
+    int exists;
+    uint64_t ino;
+    int64_t sec;
+    long nsec;
+} ready_mark;
+static ready_mark ready_mark_read(const char *path)
+{
+    struct stat st;
+    ready_mark m = {0};
+    if (stat(path, &st)) return m;
+    m.exists = 1;
+    m.ino = (uint64_t)st.st_ino;
+    m.sec = (int64_t)st.st_mtime;
+    m.nsec = N3_ST_MTIME_NSEC(&st);
+    return m;
+}
+/* Before the first picture the receiver may have been started again after we sent our settings (then). The new one
+ * reads analog.cmd from its end on, so it has never seen them. Only in a session where the launcher does that. */
+static int settings_lost(const ready_mark *then, const ready_mark *now, rx_state state)
+{
+    if (state != RX_WATCHED && state != RX_RESTARTING) return 0;
+    if (!now->exists) return 0;
+    return !then->exists || now->ino != then->ino || now->sec != then->sec || now->nsec != then->nsec;
+}
+
 #include "n3_buzzer.h"
 
 static void *ui_reader_main(void *arg)
@@ -1433,25 +1479,52 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     ic->reopen_at = now_us() + 1000000ULL;
 }
 
+static int g_stick_invert = 0; /* 0=default, 1=vertical swap, 2=180-deg UP/DOWN+LEFT/RIGHT swap (Issue #75) */
+static time_t g_conf_self_mtime = 0;
+static off_t g_conf_self_size = 0;
+
+static void note_analog_conf_stat(void)
+{
+    struct stat st;
+    if (stat(ANALOG_CONF_PATH, &st) == 0) {
+        g_conf_self_mtime = st.st_mtime;
+        g_conf_self_size = st.st_size;
+    }
+}
+
+static void poll_external_analog_conf(void)
+{
+    struct stat st;
+    if (stat(ANALOG_CONF_PATH, &st) != 0) return;
+    if (st.st_mtime == g_conf_self_mtime && st.st_size == g_conf_self_size) return;
+    g_conf_self_mtime = st.st_mtime;
+    g_conf_self_size = st.st_size;
+    int si = conf_get_int(ANALOG_CONF_PATH, "stick_invert", -1);
+    if (si >= 0 && si <= 2)
+        __atomic_store_n(&g_stick_invert, si, __ATOMIC_RELAXED);
+}
+
 /* A failed write or close (full /data, I/O error) leaves the last good analog.conf in place. */
 static void save_analog_conf(const input_ctl_t *ic)
 {
     const char *tmp = ANALOG_CONF_PATH ".tmp";
     FILE *fp = fopen(tmp, "w");
     if (!fp) return;
+    const int stick_now = __atomic_load_n(&g_stick_invert, __ATOMIC_RELAXED);
     int bad = fprintf(fp,
             "conf_v=%d\nband=%c\nch=%d\nstd=%d\nfast_bw=%d\npreset=%d\nauto_level=%d\n"
             "vsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\ndvr_mode=%d\n"
             "brightness=%d\ncontrast=%d\ngamma=%d\nsharpness=%d\ndespike=%d\nmono_comb=%d\n"
-            "chroma_smooth=%d\nweak_adapt=%d\nrf_bw=%d\nlow_latency=%d\n",
+            "chroma_smooth=%d\nweak_adapt=%d\nrf_bw=%d\nlow_latency=%d\nstick_invert=%d\n",
             ANALOG_CONF_VERSION, k_band_names[ic->band_idx], ic->ch_idx + 1, ic->std_mode,
             ic->fast_bw, ic->preset, ic->auto_level,
             ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation, dvr_mode,
             ic->brightness, ic->contrast, ic->gamma, ic->sharpness, ic->despike, ic->mono_comb,
-            ic->chroma_smooth, ic->weak_adapt, ic->rf_bw, ic->menu.low_latency) < 0;
+            ic->chroma_smooth, ic->weak_adapt, ic->rf_bw, ic->menu.low_latency, stick_now) < 0;
     bad |= ferror(fp) != 0;
     bad |= fclose(fp) != 0;
     if (bad || rename(tmp, ANALOG_CONF_PATH)) unlink(tmp);
+    else note_analog_conf_stat();
 }
 
 /* For the next start: the renderer reads analog.conf, Settings > Analog reads choice.conf. */
@@ -1563,6 +1636,61 @@ static void send_picture_tuning(const input_ctl_t *ic)
     if (p != cmd) send_analog_cmd(ic->cmd_path, cmd);
 }
 
+/* The decoder preferences, always all of them, so the receiver and this renderer agree from the first frame: at the
+ * start, and to a receiver that was started again. Never set-bw here: the receiver has read rf_bw itself before its
+ * first bandwidth write. */
+static void send_receiver_settings(const input_ctl_t *ic)
+{
+    char cmd[256];
+    snprintf(cmd, sizeof cmd,
+             "set-standard %d\n%sset-preset %d\nset-auto-level %d\n"
+             "%sset-ntsc-vflip %d\n%sset-sat %d\nset-low-latency %d\n",
+             ic->std_mode,
+             ic->fast_bw ? "set-vmode fast\n" : "set-vmode quality\n",
+             ic->preset, ic->auto_level,
+             k_ant_cmds[ic->ant_mode],
+             ic->vsign_pos,
+             ic->aspect_16_9 ? "set-aspect 16:9\n" : "set-aspect 4:3\n", ic->saturation,
+             ic->menu.low_latency == LOW_LATENCY_CRT ? 3 : !!ic->menu.low_latency);
+    send_analog_cmd(ic->cmd_path, cmd);
+    send_picture_tuning(ic);
+}
+
+/* Everything a new receiver has to know but the channel: never a set-mode here. Before the first picture the channel is
+ * the launcher's business: it gives each receiver its set-mode. */
+static void send_picture_settings(const input_ctl_t *ic)
+{
+    send_analog_cmd(ic->cmd_path, "renderer-yuv 1\n");
+    send_receiver_settings(ic);
+}
+
+/* A new receiver knows nothing of this session: what the menu has set since, and the channel, which may have changed
+ * after the launcher wrote its set-mode. On the channel it already has, set-mode does nothing. */
+static void receiver_came_back(const input_ctl_t *ic)
+{
+    send_picture_settings(ic);
+    if (ic->chan.n_tries) send_tune(ic, ic->chan.tried.name, ic->chan.tried.mhz);
+    else if (ic->chan.mhz) send_tune(ic, ic->chan.name, ic->chan.mhz);
+    fprintf(stderr, "n3_analog_disp: settings sent to the new receiver\n");
+}
+
+/* The receiver ended and the picture is gone: say what happens now. For as long as it lasts, one line in the log. */
+static void receiver_notice(rx_state state)
+{
+    static rx_state said;
+    if (state == RX_RESTARTING || state == RX_STOPPED) {
+        const char *shown = state == RX_STOPPED ? "Receiver stopped, hold Back to leave" : "Receiver stopped, restarting";
+        if (state != said) {
+            dvr_notify(state == RX_STOPPED ? "RECEIVER STOPPED" : "RECEIVER RESTARTING", 1, shown);
+        } else if (!dvr_notice_text()) { /* a recorder's notice has its time */
+            snprintf(dvr_notice, sizeof dvr_notice, "%s", shown);
+            dvr_notice_bad = 1;
+            dvr_notice_until = now_us() + 4000000ULL;
+        }
+    }
+    said = state;
+}
+
 static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cli_ch_set)
 {
     send_analog_cmd(ic->cmd_path, "renderer-yuv 1\n");
@@ -1630,9 +1758,13 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
             saved_chroma = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "weak_adapt") == 0) {
             ic->weak_adapt = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "stick_invert") == 0) {
+            int si = atoi(v);
+            if (si >= 0 && si <= 2) __atomic_store_n(&g_stick_invert, si, __ATOMIC_RELAXED);
         }
     }
     if (fp) fclose(fp);
+    note_analog_conf_stat();
     /* Confs written before conf_v=2 saved the old QUALITY default, not a choice:
      * move them to HYBRID once; conf_v=2 saved chroma_smooth=1 as v0.6.0's default.
      * A saved QUALITY is not restored either: it is the older decoder, kept to compare, and decodes at about
@@ -1643,22 +1775,7 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
         fprintf(stderr, "n3_analog_disp: saved preset=Quality not restored at start (Hybrid; Quality is per session)\n");
     if (conf_v >= 2 && (saved_rf_bw == 4 || saved_rf_bw == 5)) ic->rf_bw = saved_rf_bw;
     if (saved_chroma >= 0 && conf_v >= ANALOG_CONF_VERSION) ic->chroma_smooth = saved_chroma;
-    /* Always push the decoder preferences (defaults when there is no conf), so the
-     * daemon and this renderer agree from the first frame. Never set-bw here: the
-     * receiver has read rf_bw itself before its first bandwidth write. */
-    char cmd[256];
-    snprintf(cmd, sizeof cmd,
-             "set-standard %d\n%sset-preset %d\nset-auto-level %d\n"
-             "%sset-ntsc-vflip %d\n%sset-sat %d\nset-low-latency %d\n",
-             ic->std_mode,
-             ic->fast_bw ? "set-vmode fast\n" : "set-vmode quality\n",
-             ic->preset, ic->auto_level,
-             k_ant_cmds[ic->ant_mode],
-             ic->vsign_pos,
-             ic->aspect_16_9 ? "set-aspect 16:9\n" : "set-aspect 4:3\n", ic->saturation,
-             ic->menu.low_latency == LOW_LATENCY_CRT ? 3 : !!ic->menu.low_latency);
-    send_analog_cmd(ic->cmd_path, cmd);
-    send_picture_tuning(ic);
+    send_receiver_settings(ic); /* the defaults when there is no conf */
     fprintf(stderr, "n3_analog_disp: %s %s (std=%d fast=%d preset=%d ant=%s vsign=%d)\n",
             !have_conf ? "defaults, no" : (conf_v >= ANALOG_CONF_VERSION ? "loaded" : "migrated"), ANALOG_CONF_PATH,
             ic->std_mode, ic->fast_bw, ic->preset, k_ant_names[ic->ant_mode], ic->vsign_pos);
@@ -1768,6 +1885,11 @@ static void apply_setting(input_ctl_t *ic, menu_setting_t set, int delta)
         snprintf(cmd, sizeof cmd, "set-bw %d\n", ic->rf_bw);
         send_analog_cmd(ic->cmd_path, cmd);
         break;
+    case SET_STICK: {
+        const int cur = __atomic_load_n(&g_stick_invert, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_stick_invert, (cur + 3 + delta) % 3, __ATOMIC_RELAXED);
+        break;
+    }
     case SET_COUNT:
         return;
     }
@@ -1822,11 +1944,12 @@ static void run_action(input_ctl_t *ic, menu_action a)
 
 static int menu_key_of(unsigned code, menu_key_t *key)
 {
+    const int si = __atomic_load_n(&g_stick_invert, __ATOMIC_RELAXED);
     switch (code) {
-    case KEY_UP: *key = MK_UP; return 1;
-    case KEY_DOWN: *key = MK_DOWN; return 1;
-    case KEY_LEFT: *key = MK_LEFT; return 1;
-    case KEY_RIGHT: *key = MK_RIGHT; return 1;
+    case KEY_UP:    *key = (si >= 1) ? MK_DOWN  : MK_UP;    return 1;
+    case KEY_DOWN:  *key = (si >= 1) ? MK_UP    : MK_DOWN;  return 1;
+    case KEY_LEFT:  *key = (si == 2) ? MK_RIGHT : MK_LEFT;  return 1;
+    case KEY_RIGHT: *key = (si == 2) ? MK_LEFT  : MK_RIGHT; return 1;
     case KEY_ENTER: case KEY_OK: *key = MK_OK; return 1;
     case KEY_BACK: case KEY_ESC: *key = MK_BACK; return 1;
     default: return 0;
@@ -1916,6 +2039,7 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
     static const char *const std[3] = { "Auto", "NTSC", "PAL" }, *const ant[ANT_MODES] = { "Auto", "2", "3", "Dual", "Quad" };
     static const char *const fmt[3] = { "MP4 clean", "AVI", "MP4 + HUD" };
     static const char *const sharp[SHARPNESS_MAX + 1] = { "Off", "Low", "Medium", "High" };
+    static const char *const stick_lbl[3] = { "Normal", "Vertical", "180 deg" };
     static hud_view hud;
     static char sat[8], trying[32], bright[8], contr[8], gam[8], ant_label[8], left_key[32];
     static const char *names[3];
@@ -1984,6 +2108,7 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
             [SET_MONO_COMB] = ic->mono_comb ? "On" : "Off",
             [SET_CHROMA_SMOOTH] = ic->chroma_smooth && !ic->menu.low_latency ? "On" : "Off", [SET_WEAK_ADAPT] = ic->weak_adapt ? "On" : "Off",
             [SET_RF_BW] = rf_bw,
+            [SET_STICK] = stick_lbl[(unsigned)__atomic_load_n(&g_stick_invert, __ATOMIC_RELAXED) % 3u],
         },
         .anim_ms = (unsigned)(now / 1000u),
     };
@@ -2082,6 +2207,7 @@ int main(int argc, char **argv)
     devs[1] = (duss_hal_dev_desc_t){ "/dev/dji_display", attach_disp, detach_disp, NULL };
     devs[2] = (duss_hal_dev_desc_t){ NULL, NULL, NULL, NULL };
 
+    log_pipe_start(); /* DJI's threads write to the log from here on */
     int rc = hal_init(devs);
     if (rc != 0) { fprintf(stderr, "hal_init ret=%d\n", rc); _exit(1); }
 
@@ -2160,7 +2286,9 @@ int main(int argc, char **argv)
     n3_ext_init(shm_path, cmd_path, !no_osd);
     input_init(&ic, cmd_path, init_band, init_ch, !no_osd);
     menu_init(&ic.menu, ic.band_idx, ic.ch_idx, now_us());
+    ready_mark first_rx = {0}; /* the receiver that gets the settings below; looked at before they are sent */
     if (!synth_test) {
+        first_rx = ready_mark_read(DAEMON_READY_PATH);
         load_and_apply_analog_conf(&ic, cli_band_set, cli_ch_set);
         n3_ext_load_startup_conf(&ic);
         ui_reader_start();
@@ -2237,7 +2365,8 @@ int main(int argc, char **argv)
         uint64_t now = now_us();
         if (!last_word && now >= daemon_check) {
             daemon_check = now + 500000ULL;
-            if (wait_daemon_gone(DAEMON_PID_PATH) && access(shm_path, F_OK) != 0)
+            const rx_state rx = rx_state_read(RX_STATE_PATH);
+            if (wait_daemon_gone(DAEMON_PID_PATH) && access(shm_path, F_OK) != 0 && (rx == RX_NOBODY || rx == RX_STOPPED))
                 last_word = "Receiver stopped - returning to O4";
         }
         if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) {
@@ -2295,6 +2424,11 @@ int main(int argc, char **argv)
     const int no_ultra_hold = access("/data/local/tmp/odji/no_ultra_hold", F_OK) == 0; /* for the bench */
     int picture_only = 0; /* the last frame had no menu, message or card: only then Beam may run */
     int crt_picture_only = 0; /* same clean-picture guard for Zero-Flip CRT */
+    const ready_mark this_rx = ready_mark_read(DAEMON_READY_PATH);
+    if (settings_lost(&first_rx, &this_rx, rx_state_read(RX_STATE_PATH))) {
+        send_picture_settings(&ic);
+        fprintf(stderr, "n3_analog_disp: receiver replaced before the first picture: settings sent again\n");
+    }
     channel_set_grid(&ic, ic.band_idx, ic.ch_idx, now_us());
     ic.live = 1;
     exp_disp_latest_update();
@@ -2328,9 +2462,13 @@ int main(int argc, char **argv)
         if (live_low_latency != ic.menu.low_latency) {
             live_low_latency = ic.menu.low_latency;
             crt_unpin_reset(&staged);
+            n3_crt_pacer_init(&crt_pacer);
             n3_lcd_enable(0);
             for (int par = 0; par < 2; ++par) {
-                yuv_geom[par].hlinear = yuv_geom[par].vlinear = !!live_low_latency;
+                /* Keep crisp 4-tap Catmull-Rom horizontal scaling (+ NEON OSD stroke guard) in all
+                 * Low-Latency modes (~0.10 ms/strip hidden in RF air time); only vertical uses fast 2-tap. */
+                yuv_geom[par].hlinear = 0;
+                yuv_geom[par].vlinear = !!live_low_latency;
                 yuv_geom[par].height = 0; /* regenerate the taps for the same input dimensions */
             }
             race_held = !!live_low_latency;
@@ -2393,6 +2531,7 @@ int main(int argc, char **argv)
         channel_follow(&ic, shm->freq_mhz, shm->mode == 1u && now_us() - last_frame_us < 1000000u, now_us());
         if (shm->mode == 1u && shm->freq_mhz != lcd_mhz) {
             lcd_mhz = shm->freq_mhz;
+            n3_crt_pacer_init(&crt_pacer);
             n3_lcd_retuned();
         }
         if (n3_lcd_quiet()) {
@@ -2427,8 +2566,16 @@ int main(int argc, char **argv)
                 staged.gen = 0; staged.done_y = 0;
                 stage_dst = pending_slot >= 0 ? (uint8_t *)ion_va[pending_slot] : NULL;
             }
+            const uint32_t prev_gen = staged.gen;
+            const int prev_done_y = staged.done_y;
             prestage_us += try_prestage_yuv(shm, ic.aspect_16_9, n3_crt_is_pinned(&crt) ? DISP_H : early ? BEAM_CUT : ui_rows,
                                             stage_dst, &staged, g_rc.surf >= 0 ? g_rc.gen : 0u, g_rc.slot);
+            if (n3_crt_is_pinned(&crt) && !crt.is_pal && staged.gen &&
+                (prev_gen != staged.gen || prev_done_y == 0) &&
+                staged.done_y >= 80 && staged.done_y <= 360 && staged.gen != crt_strip0_gen) {
+                crt_strip0_gen = staged.gen;
+                crt_strip0_done_us = now_us();
+            }
             if (!early && !g_race.on && (!g_dl.cap || n3_crt_is_pinned(&crt)))
                 prestage_us += tail_follow(shm, last_commit, ic.aspect_16_9, n3_crt_is_pinned(&crt) ? DISP_H : ui_rows, stage_dst, &staged);
             if (early && staged.gen && staged.gen != beam.decided && staged.done_y == BEAM_CUT && staged.h == 240u && (staged.fmt & SHM3_FMT_FIELD)) {
@@ -2470,8 +2617,10 @@ int main(int argc, char **argv)
                         last_commit = 0;
                         staged.gen = 0; staged.done_y = 0;
                         fprintf(stderr, "n3_analog_disp: SHM3 re-created; re-mapped %s\n", shm_path);
+                        receiver_came_back(&ic);
                         continue;
                     }
+                    receiver_notice(rx_state_read(RX_STATE_PATH));
                 }
                 const uint64_t stale_after = shm->mode == 2u ? SCAN_STEP_US : STALE_FRAME_US;
                 if (now - last_frame_us >= stale_after && now - last_stale_draw_us >= 100000ULL) {
@@ -2563,6 +2712,15 @@ int main(int argc, char **argv)
                 if (frame_blit > blit_max) blit_max = frame_blit;
                 if (frame_work > work_max) work_max = frame_work;
                 n3_crt_note_field(&crt, (uint32_t)(DISP_H - y_from));
+                if (!is_pal_field && n3_lcd_beam_ready(finish_us)) {
+                    const uint64_t vs = n3_lcd_last_vsync(finish_us);
+                    if (vs) {
+                        const uint64_t s0 = crt_strip0_gen == sgen ? crt_strip0_done_us : 0u;
+                        const int32_t slack = n3_crt_field_slack_us(vs, s0, finish_us);
+                        const int step_us = n3_crt_pace_step(&crt_pacer, slack);
+                        if (step_us) n3_lcd_move(step_us);
+                    }
+                }
                 if (lcd_field) { n3_lcd_enable_std(1, is_pal_field); n3_lcd_submitted(finish_us, sts); }
                 n3_lat_add(&g_lat, sts, finish_us);
                 frames++;
@@ -2729,12 +2887,14 @@ report:;
                          (unsigned)(g_dl_wait_us / (nrep + g_dl_drops)));
             g_dl_drops = 0;
             g_dl_wait_us = 0;
+            char log_text[24] = "";
+            if (log_pipe.on) snprintf(log_text, sizeof log_text, " log_us=%u", __atomic_exchange_n(&log_pipe.worst_us, 0u, __ATOMIC_RELAXED));
             fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u blit_us=%u fmt=0x%x scale_us=%u work_us=%u"
-                            " blit_max_us=%u work_max_us=%u inflight=%.2f recyc_us=%u recyc_n=%u recyc_min_us=%u lat_us=%u/%u restage=%u%s%s\n",
+                            " blit_max_us=%u work_max_us=%u inflight=%.2f recyc_us=%u recyc_n=%u recyc_min_us=%u lat_us=%u/%u restage=%u%s%s%s\n",
                     frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit, sfmt, avg_scale, avg_work, max_blit, max_work,
                     inflight, n_rec ? (unsigned)(rec_sum / n_rec) : 0u, n_rec,
                     rec_min == UINT64_MAX ? 0u : (unsigned)rec_min, (unsigned)lat50, (unsigned)lat95,
-                    (unsigned)restage_n, dl, vs);
+                    (unsigned)restage_n, dl, vs, log_text);
             restage_n = 0;
             if (beam_on)
                 fprintf(stderr, "beam: early=%u/%u wait=%u phase=%u margin=%u queue=%u late=%u ahead_us=%u margin_min_us=%u\n", beam.fields, nrep,
@@ -2742,10 +2902,15 @@ report:;
                         beam.fields ? (unsigned)(beam.early_sum / beam.fields) : 0u, (unsigned)beam.margin_min);
             if (beam_on && beam.replace) fprintf(stderr, "beam: replaced=%u\n", beam.replaced);
             beam_report_reset(&beam);
-            if (crt_want && (crt.zero_flips || crt.latches))
-                fprintf(stderr, "crt: zero_flip=%u/%u latches=%u mono=%d pal=%d rem_rows=%u\n",
+            if (crt_want && (crt.zero_flips || crt.latches)) {
+                int32_t smin = 0;
+                uint32_t lates = 0, steps = 0;
+                n3_crt_pacer_report(&crt_pacer, &smin, &lates, &steps);
+                fprintf(stderr, "crt: zero_flip=%u/%u latches=%u mono=%d pal=%d rem_rows=%u slack_min_us=%d late=%u steps=%u\n",
                         crt.zero_flips, nrep, crt.latches, ic.fast_bw != 0, crt.is_pal,
-                        crt.zero_flips ? (unsigned)(crt.tail_rows_sum / crt.zero_flips) : 0u);
+                        crt.zero_flips ? (unsigned)(crt.tail_rows_sum / crt.zero_flips) : 0u,
+                        (int)smin, lates, steps);
+            }
             n3_crt_report_reset(&crt);
             beam_replace_update();
             exp_disp_latest_update();

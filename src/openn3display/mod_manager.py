@@ -80,14 +80,15 @@ class ModManager:
 
         A complete backup is never replaced: it may be the only copy from before the menu was installed.
         """
-        from .integra import guard_block_n3_operation_on_integra
+        from .goggles_detect import guard_require_goggle_family
 
         try:
             r_dev = self.dev.shell("getprop ro.product.device", timeout=5.0)
             dev_id = (r_dev.stdout or "").strip().splitlines()[0].strip() if (r_dev.stdout or "").strip() else ""
-            ok_guard, msg_guard = guard_block_n3_operation_on_integra(dev_id, "N3 /vendor backup")
-            if not ok_guard:
-                return False, msg_guard
+            if dev_id:
+                ok_guard, msg_guard = guard_require_goggle_family(dev_id, {"n3"}, "N3 /vendor backup")
+                if not ok_guard:
+                    return False, msg_guard
         except Exception:
             pass
         bdir = Path(backup_dir or self.cfg.backup_dir)

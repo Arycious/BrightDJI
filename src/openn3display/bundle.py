@@ -62,6 +62,10 @@ BOOT_HOOK_TEXT = (
     "case \"$BOOT_ID\" in ''|*[!0-9a-f-]*) exit 0 ;; esac\n"
     "mkdir -p /data/local/tmp/odji || exit 1\n"
     "mkdir \"/data/local/tmp/odji/boot_${BOOT_ID}.done\" 2>/dev/null || exit 0\n"
+    # Fire custom startup audio-logo immediately (~10 s after power-on, right as DJI screen lights up!)
+    "if [ -f /data/dji/brightdji_startup_sound.sh ]; then\n"
+    "    nohup /system/bin/sh /data/dji/brightdji_startup_sound.sh </dev/null >/dev/null 2>&1 &\n"
+    "fi\n"
     # /data is ~488 MiB: drop the once-per-boot markers of earlier boots (they are empty
     # directories) and cut the append-only logs to their last 500 lines above 512 KiB.
     "for d in /data/local/tmp/odji/boot_*.done /data/local/tmp/odji/persist_boot_*.done; do\n"

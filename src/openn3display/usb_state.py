@@ -17,7 +17,10 @@ _GOGGLES = "VID_2CA3&PID_0020"
 _CONTROL = f"{_GOGGLES}&MI_04"  # the interface that turns ADB on
 _INTEGRA_HALO = "VID_2CA3&PID_0021"  # DJI Goggles Integra / Goggles 2 in HaloOS UVC+ADB / FastUSB mode
 _INTEGRA_HALO_ADB = f"{_INTEGRA_HALO}&MI_02"
-GogglesUsbModel = Literal["n3", "integra_halo", ""]
+_GOGGLES_V2 = "VID_2CA3&PID_001F"  # DJI FPV Goggles V2 (wm150_gls: WTFOS ADB/RNDIS + RMVT Bulk Video)
+_GOGGLES_V2_BULK = f"{_GOGGLES_V2}&MI_03"
+_GOGGLES_V2_ADB = f"{_GOGGLES_V2}&MI_04"
+GogglesUsbModel = Literal["n3", "integra_halo", "goggles_v2", ""]
 
 
 def _instances(hardware_id: str) -> Iterator[tuple[str, str]]:
@@ -48,9 +51,6 @@ def _present(instance_id: str) -> bool:
     return ctypes.windll.cfgmgr32.CM_Locate_DevNodeW(ctypes.byref(node), ctypes.c_wchar_p(instance_id), 0) == 0
 
 
-_LIBUSB_SERVICES = frozenset({"winusb", "libusbk", "libusb0"})
-
-
 def goggles_on_usb(
     instances: Callable[[str], Iterator[tuple[str, str]]] = _instances,
     present: Callable[[str], bool] = _present,
@@ -61,7 +61,7 @@ def goggles_on_usb(
     try:
         services = [svc for ident, svc in instances(_CONTROL) if present(ident)]
         if services:
-            return "ready" if any(s.lower() in _LIBUSB_SERVICES for s in services) else "needs_driver"
+            return "ready" if any(s.lower() == "winusb" for s in services) else "needs_driver"
         return "no_interface" if any(present(ident) for ident, _ in instances(_GOGGLES)) else "absent"
     except OSError:
         return "unknown"
@@ -82,6 +82,22 @@ def integra_halo_on_usb(
         return False
 
 
+def goggles_v2_on_usb(
+    instances: Callable[[str], Iterator[tuple[str, str]]] = _instances,
+    present: Callable[[str], bool] = _present,
+) -> bool:
+    """True when DJI FPV Goggles V2 (wm150, VID_2CA3&PID_001F) are plugged in."""
+    if sys.platform != "win32" and instances is _instances:
+        return False
+    try:
+        return any(
+            any(present(ident) for ident, _ in instances(hw))
+            for hw in (_GOGGLES_V2, _GOGGLES_V2_BULK, _GOGGLES_V2_ADB)
+        )
+    except OSError:
+        return False
+
+
 def detect_goggles_usb_model(
     instances: Callable[[str], Iterator[tuple[str, str]]] = _instances,
     present: Callable[[str], bool] = _present,
@@ -92,8 +108,11 @@ def detect_goggles_usb_model(
     try:
         has_n3 = any(present(ident) for ident, _ in instances(_GOGGLES))
         has_integra = integra_halo_on_usb(instances=instances, present=present)
+        has_v2 = goggles_v2_on_usb(instances=instances, present=present)
         if has_integra and not has_n3:
             return "integra_halo"
+        if has_v2 and not has_n3:
+            return "goggles_v2"
         if has_n3:
             return "n3"
         return ""

@@ -212,6 +212,8 @@ def test_menu_phase_retries_ro_and_fails_closed():
 
     ctl = AnalogController(StreamConfig())
     ctl.dev = MagicMock()
+    ctl._vendor_token = "tok1"
+    ctl.dev.shell.return_value = MagicMock(returncode=0, stdout="tok1 0\n", stderr="")
     ctl._open_vendor_window = MagicMock(return_value=(True, ""))
     ctl._close_vendor_window = MagicMock(return_value=True)
     ctl._vendor_is_ro = MagicMock(return_value=True)
@@ -226,7 +228,7 @@ def test_menu_phase_retries_ro_and_fails_closed():
     ctl._close_vendor_window = MagicMock(return_value=False)
     ok, detail = ctl._menu_phase("finish")
     assert not ok and "Could not verify /vendor read-only" in detail
-    assert ctl.dev.run_in_dji_services.call_args.args[0] == f"/system/bin/sh {MENU_COMMIT_SCRIPT} finish"
+    assert f"/system/bin/sh {MENU_COMMIT_SCRIPT} finish" in ctl.dev.run_in_dji_services.call_args.args[0]
     # Never start a phase on a writable /vendor, and never run the commit if the
     # device guard could not open the rw window.
     ctl._vendor_is_ro = MagicMock(return_value=False)

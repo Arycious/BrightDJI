@@ -35,7 +35,7 @@ import urllib.request
 
 from . import __version__
 
-REPO = "nitinbngowda/OpenN3Display"
+REPO = "Arycious/BrightDJI"
 API = f"https://api.github.com/repos/{REPO}"
 LATEST_URL = f"{API}/releases/latest"
 LIST_URL = f"{API}/releases?per_page=10"

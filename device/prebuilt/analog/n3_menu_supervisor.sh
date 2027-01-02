@@ -48,7 +48,7 @@ log() {
 # log). dji_glasses creates its own uinput devices, so the /dev/input node of
 # omc_keys (the last one it adds) dates the instance that is running now.
 GLASSES_UP="$RUN_DIR/glasses_bound_at"
-GLASSES_SETTLE_SEC=15
+GLASSES_SETTLE_SEC=5
 now_s() {
     date +%s 2>/dev/null
 }
@@ -155,22 +155,22 @@ stop_glasses_clean() {
     # Always setprop 0 FIRST so init never races to respawn a second dji_glasses
     setprop dji.glasses_service 0
     i=0
-    while [ "$i" -lt 25 ]; do
+    while [ "$i" -lt 50 ]; do
         [ "$(getprop init.svc.dji_glasses 2>/dev/null)" = "stopped" ] && break
-        sleep 0.2
+        sleep 0.1
         i=$((i + 1))
     done
     # Graceful SIGTERM first so VOP/display pipeline shuts down cleanly
     pkill -x dji_glasses 2>/dev/null || killall dji_glasses 2>/dev/null || true
     i=0
-    while [ "$i" -lt 15 ]; do
+    while [ "$i" -lt 30 ]; do
         [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = "0" ] && return 0
-        sleep 0.2
+        sleep 0.1
         i=$((i + 1))
     done
     # Escalate to SIGKILL only if still alive after 3s
     pkill -9 -x dji_glasses 2>/dev/null || killall -9 dji_glasses 2>/dev/null || true
-    sleep 0.5
+    sleep 0.2
 }
 
 ensure_media_tap() {
@@ -199,17 +199,48 @@ ensure_media_tap() {
     LD_PRELOAD=/vendor/mod_n3_menu.so /system/bin/dji_media_server >/dev/null 2>&1 &
 }
 
+# DJI's player service can freeze while it lets go of a dji_glasses that was just stopped: it waits for
+# its own lock, and DJI's album plays nothing until a restart (1 of 15 stops, goggles, 2026-12-27).
+# Restart it while the UI is down. Never under the Analog picture (disp.pid). Same in n3_analog_launcher.sh.
+media_player_refresh() {
+    [ "$(getprop ro.product.device)" = e3t_zv300 ] || return 0
+    [ "$(getprop init.svc.dji_media_player)" = running ] || return 0
+    [ "$(grep -c 0x1c00 /proc/net/unix)" = 0 ] && [ ! -f "$RUN_DIR/disp.pid" ] || return 0
+    setprop dji.media_player 0
+    tries=0
+    while [ "$(getprop init.svc.dji_media_player)" != stopped ] && [ "$tries" -lt 20 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    setprop dji.media_player 1
+    tries=0
+    while [ "$(getprop init.svc.dji_media_player)" != running ] && [ "$tries" -lt 20 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    return 0
+}
+
 launch_glasses_with_menu() {
     MENU_PRELOADED=0
     if [ -f "$NO_MENU" ] || [ ! -f /vendor/mod_n3_menu.so ]; then
+        media_player_refresh
         setprop dji.glasses_service 1
         return
     fi
-    stop_glasses_clean
     ctx="$(cat /proc/self/attr/current 2>/dev/null || true)"
+    emt_pid=""
     case "$ctx" in
         *start_dji_system*|*dji_services*)
-            ensure_media_tap
+            ensure_media_tap >/dev/null 2>&1 &
+            emt_pid=$!
+            ;;
+    esac
+    stop_glasses_clean
+    media_player_refresh
+    [ -z "$emt_pid" ] || wait "$emt_pid" 2>/dev/null || true
+    case "$ctx" in
+        *start_dji_system*|*dji_services*)
             LD_PRELOAD=/vendor/mod_n3_menu.so /system/bin/dji_glasses -g -f >/data/dji/glasses_menu.log 2>&1 &
             MENU_PRELOADED=1
             ;;
@@ -268,8 +299,8 @@ launch_glasses_with_menu_once() {
     wait_radio_reset || { rm -f "$LAUNCH_LOCK"; return 1; }
     launch_glasses_with_menu
     i=0
-    while [ "$i" -lt 50 ] && [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != 1 ]; do
-        sleep 0.2
+    while [ "$i" -lt 100 ] && [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != 1 ]; do
+        sleep 0.1
         i=$((i + 1))
     done
     if [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = 1 ]; then
@@ -385,6 +416,7 @@ fi
 echo "$$" > "$PIDFILE"
 
 log "Supervisor online (pid=$$ ctx=$(cat /proc/self/attr/current 2>/dev/null))"
+
 # Drop service markers, leases and acks left by a session that ended in a reboot.
 /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" cleanup-stale >> "$LOG" 2>&1
 
@@ -410,9 +442,8 @@ wait_stock_ui() {
     return 0
 }
 
-# Cold boot (start_dji_system): attach the menu as soon as the stock UI has been
-# up for GLASSES_SETTLE_SEC. The settle in stop_glasses_clean is the only fixed
-# wait; it used to run after another 4 s sleep and from a late start point.
+# Cold boot (start_dji_system): attach the menu + custom wallpaper FIRST without
+# waiting for cleanup-stale fork overhead, as soon as the stock UI has settled.
 ctx="$(cat /proc/self/attr/current 2>/dev/null || true)"
 case "$ctx" in
     *start_dji_system*)
@@ -592,6 +623,35 @@ while true; do
                         setprop dji.glasses_service 1
                     fi
                 fi
+            else
+                launch_glasses_with_menu_once
+            fi
+            rm -f "$MENU_SESSION"
+        elif [ "$act" = "avatar_start" ] || [ "$act" = "avatar_bind" ] || [ "$act" = "avatar_test" ]; then
+            log "Menu triggered Walksnail Avatar action: $act"
+            echo "$SUP_BOOT_ID:$$" > "$MENU_SESSION"
+            if [ -f "$RUN_DIR/menu_helper.pid" ]; then
+                echo 1 > "$CMD_STOP"
+                i=0
+                while [ "$i" -lt 30 ]; do
+                    [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = "0" ] && break
+                    sleep 0.2
+                    i=$((i + 1))
+                done
+            else
+                stop_glasses_clean
+            fi
+            if [ -f "$ANALOG_HOME/n3_avatar_launcher.sh" ]; then
+                case "$act" in
+                    avatar_bind) /system/bin/sh "$ANALOG_HOME/n3_avatar_launcher.sh" bind >> "$LOG" 2>&1 ;;
+                    avatar_test) /system/bin/sh "$ANALOG_HOME/n3_avatar_launcher.sh" test6s >> "$LOG" 2>&1 ;;
+                    *)           /system/bin/sh "$ANALOG_HOME/n3_avatar_launcher.sh" start >> "$LOG" 2>&1 ;;
+                esac
+            fi
+            rm -f "$CMD_STOP" "$CMD_START"
+            sleep 0.5
+            if [ -f "$RUN_DIR/menu_helper.pid" ]; then
+                echo 1 > "$CMD_START"
             else
                 launch_glasses_with_menu_once
             fi

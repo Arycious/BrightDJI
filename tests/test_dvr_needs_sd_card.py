@@ -11,7 +11,7 @@ import pytest
 # a plain folder on the parent file system. The renderer answers a request by removing it.
 STUBS = """
 pgrep() {{ return 0; }}
-sleep() {{ [ ! -e dvr.request ] || {{ cat dvr.request > asked; rm -f dvr.request; echo recording={after} > avc.status; }}; }}
+sleep() {{ [ ! -e dvr.request ] || {{ cat dvr.request > asked; rm -f dvr.request; printf 'recording={after}\\ndvr_frames=1\\ndvr_file=/mnt/media_rw/sdcard0/DCIM/100MEDIA/DJI_0001.MP4\\nsegment=0\\nstate={after_state}\\n' > avc.status; }}; }}
 stat() {{ case "$3" in */sdcard0) {card} ;; */media_rw) echo 7 ;; esac; }}
 """
 CARD, NO_CARD, PLAIN_FOLDER = "echo 12", "return 1", "echo 7"
@@ -20,11 +20,16 @@ CARD, NO_CARD, PLAIN_FOLDER = "echo 12", "return 1", "echo 7"
 def _run(ctl, goggles, monkeypatch, card: str, action: str, preset: str = "auto", before: int = 0):
     run_dir = goggles.path("/data/local/tmp/odji")
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "avc.status").write_bytes(f"recording={before}\n".encode())
+    before_state = "recording" if before else "stopped"
+    (run_dir / "avc.status").write_bytes(
+        f"recording={before}\ndvr_frames=1\ndvr_file=/mnt/media_rw/sdcard0/DCIM/100MEDIA/DJI_0001.MP4\nsegment=0\nstate={before_state}\n".encode()
+    )
     launcher = goggles.path("/data/dji/analog/n3_analog_launcher.sh")
     launcher.parent.mkdir(parents=True, exist_ok=True)
     launcher.write_bytes(b"# dvr.request\n")
-    stubs = STUBS.format(card=card, after=0 if action == "stop" else 1 - before if action == "toggle" else 1)
+    after = 0 if action == "stop" else 1 - before if action == "toggle" else 1
+    after_state = "recording" if after else "saved"
+    stubs = STUBS.format(card=card, after=after, after_state=after_state)
     monkeypatch.setattr(ctl, "_has_adb", lambda: True)
     monkeypatch.setattr(ctl.dev, "shell", lambda cmd, timeout=20.0: goggles.shell(stubs + cmd, timeout))
     ok, msg = ctl.set_dvr(action, preset)

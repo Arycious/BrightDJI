@@ -10,42 +10,52 @@ from .. import flow
 from ..analog import FPV_BANDS, channel_freq_mhz
 from ..config import StreamConfig
 from ..flow import Model, Offer, Side, Strip
+from ..i18n import tr
 from ..o4_race_boost import O4_BOOST_BY_KEY, O4_BOOST_MODES, O4BoostStatus
+from ..telemetry import LiveTelemetry
 from .taskcard import RowList, TaskCard, bullet
-from .theme import AMBER, BG, BLUE, CARD, FG, OK, SOFT, SUB, TONES, Theme, blend
+from .theme import AMBER, BG, BLUE, CARD, FG, LINE, OK, SIDE_BG, SOFT, SUB, TONES, Theme, blend
 from .widgets import Box, Button, Choice, Goggles, Scroller, Select, Switch, Text, frame, small_button
 
 Act = Callable[[str], None]
-GAP = 14  # between cards
+GAP = 16  # calm breathing space between cards
 
 
 class SidePanel(Box):
-    """The goggles on the left: picture, state and facts."""
+    """Compact Stealth Clean goggles status card nested at the bottom of the left sidebar."""
 
-    FACTS = ("Firmware", "Battery", "Persistent Root", "Analog")
+    FACT_KEYS = ("side.fw", "side.batt", "side.root", "side.analog")
 
     def __init__(self, parent: tk.Misc, theme: Theme) -> None:
-        super().__init__(parent, theme)
+        super().__init__(parent, theme, bg=CARD, outside=SIDE_BG, radius=10)
         px = theme.px
-        self.configure(width=px(256))
-        self.pack_propagate(False)
-        self.picture = Goggles(self, theme)
-        self.picture.pack(pady=(px(28), px(18)))
-        self.name = Text(self, "", theme.name, anchor="center")
-        self.name.pack(fill="x", padx=px(20))
-        self.state = Text(self, "", theme.label, anchor="center", wrap=True)
-        self.state.pack(fill="x", padx=px(20), pady=(px(2), 0))
+        # Seamless sprite viewport matching the sprite sheet's #17181b dark tile matte
+        pic_well = tk.Frame(self, bg="#17181b", bd=0, highlightthickness=1, highlightbackground=LINE)
+        pic_well.pack(fill="x", padx=px(12), pady=(px(12), px(8)))
+        self.picture = Goggles(pic_well, theme)
+        self.picture.pack(pady=px(6))
+        self.name = Text(self, "", theme.label_bold, anchor="center")
+        self.name.pack(fill="x", padx=px(12))
+        self.state = Text(self, "", theme.small, anchor="center", wrap=True)
+        self.state.pack(fill="x", padx=px(12), pady=(px(2), px(8)))
         bottom = frame(self)
-        bottom.pack(side="bottom", fill="x", padx=px(20), pady=(0, px(22)))
+        bottom.pack(fill="x", padx=px(14), pady=(0, px(12)))
+        self._fact_labels: list[Text] = []
         self.values: list[Text] = []
-        for title in self.FACTS:
+        for key in self.FACT_KEYS:
             line = frame(bottom)
-            line.pack(fill="x", pady=px(6))
-            Text(line, title, theme.label, fg=SUB).pack(side="left")
-            value = Text(line, "", theme.label_bold)
+            line.pack(fill="x", pady=px(3))
+            lbl = Text(line, tr(key), theme.small, fg=SUB)
+            lbl.pack(side="left")
+            self._fact_labels.append(lbl)
+            value = Text(line, "", theme.small_bold)
             value.pack(side="right")
             self.values.append(value)
         self.note = Text(bottom, "", theme.small, fg=SUB, wrap=True)
+
+    def apply_language(self) -> None:
+        for lbl, key in zip(self._fact_labels, self.FACT_KEYS):
+            lbl.configure(text=tr(key))
 
     def show(self, side: Side) -> None:
         self.picture.show(side.picture)
@@ -56,7 +66,7 @@ class SidePanel(Box):
             label.configure(text=side.facts[i] if side.facts else "–", fg=colour)
         self.note.configure(text=side.note)
         if side.note:
-            self.note.pack(fill="x", pady=(self.theme.px(10), 0))
+            self.note.pack(fill="x", pady=(self.theme.px(6), 0))
         else:
             self.note.pack_forget()
 
@@ -146,12 +156,16 @@ class Page(tk.Frame):
     def show(self, m: Model, cfg: StreamConfig) -> None:
         raise NotImplementedError
 
-    def _panel(self, gap: int = 18) -> tuple[Box, tk.Frame]:
+    def _panel(self, gap: int = 20) -> tuple[Box, tk.Frame]:
         px = self.theme.px
         box = Box(self.home.body, self.theme)
         inner = frame(box)
-        inner.pack(fill="both", expand=True, padx=px(26), pady=px(gap + 4))
+        inner.pack(fill="both", expand=True, padx=px(26), pady=px(gap + 2))
         return box, inner
+
+    def apply_language(self) -> None:
+        """Override in subclasses to live-translate static labels & buttons."""
+        return None
 
     def _line(self, parent: tk.Misc, label: str, width: int) -> tk.Frame:
         px = self.theme.px
@@ -160,7 +174,9 @@ class Page(tk.Frame):
         left = tk.Frame(line, bg=CARD, width=px(width), height=px(20))
         left.pack_propagate(False)
         left.pack(side="left", padx=(0, px(14)))
-        Text(left, label, self.theme.label, fg=SUB).pack(anchor="w")
+        lbl = Text(left, label, self.theme.label, fg=SUB)
+        lbl.pack(anchor="w")
+        line._label_widget = lbl  # type: ignore[attr-defined]
         return line
 
 
@@ -211,11 +227,15 @@ class AnalogPage(Page):
 
         self.offer_card = Box(body, theme)
         self.tuner, t = self._panel()
+        self._an_title = Text(t, tr("analog.title"), theme.title)
+        self._an_title.pack(anchor="w")
+        self._an_sub = Text(t, tr("analog.sub"), theme.small, fg=SUB, wrap=True)
+        self._an_sub.pack(anchor="w", fill="x", pady=(px(4), px(16)))
         top = frame(t)
         top.pack(fill="x")
         self.channel = Text(top, "R5", theme.channel)
-        self.channel.pack(side="left", padx=(0, px(14)))
-        self.power = Button(top, theme, "Start Analog", lambda: act(self._power_action))
+        self.channel.pack(side="left", padx=(0, px(16)))
+        self.power = Button(top, theme, tr("analog.start"), lambda: act(self._power_action))
         self._power_action = "start_analog"
         self.power.pack(side="right")
         words = frame(top)
@@ -224,22 +244,33 @@ class AnalogPage(Page):
         self.mhz.pack(anchor="w")
         self.hint = Text(words, "", theme.small, fg=SUB, wrap=True)
         self.hint.pack(anchor="w", fill="x")
-        self.bands = Choice(self._line(t, "Band", 64), theme, [(b, b, "") for b in FPV_BANDS],
+        self._band_row = self._line(t, tr("analog.band"), 72)
+        self.bands = Choice(self._band_row, theme, [(b, b, "") for b in FPV_BANDS],
                             lambda b: self._tune(b, int(self.channels.value or 5)))
         self.bands.pack(side="left", fill="x", expand=True)
-        self.channels = Choice(self._line(t, "Channel", 64), theme, [(str(c), str(c), "") for c in range(1, 9)],
+        self._ch_row = self._line(t, tr("analog.channel"), 72)
+        self.channels = Choice(self._ch_row, theme, [(str(c), str(c), "") for c in range(1, 9)],
                                lambda c: self._tune(self.bands.value or "R", int(c)))
         self.channels.pack(side="left", fill="x", expand=True)
         actions = frame(t)
-        actions.pack(fill="x", pady=(px(16), 0))
+        actions.pack(fill="x", pady=(px(18), 0))
         self.buttons = {
-            a: small_button(actions, theme, text, lambda x=a: act(x))
-            for a, text in (("scan", "Scan channels"), ("bars", "Test with color bars"), ("record", "Record"),
-                            ("copy_clip", "Copy last clip to PC"))
+            a: small_button(actions, theme, tr(k), lambda x=a: act(x))
+            for a, k in (("scan", "analog.scan"), ("bars", "analog.bars"), ("record", "analog.record"),
+                         ("copy_clip", "analog.copy_clip"))
         }
         self.scan_card, self._scan_inner = self._panel()
         self.live_hint = StripCard(body, theme, act)
         self.version = StripCard(body, theme, act)
+
+    def apply_language(self) -> None:
+        self._an_title.configure(text=tr("analog.title"))
+        self._an_sub.configure(text=tr("analog.sub"))
+        self._band_row._label_widget.configure(text=tr("analog.band"))  # type: ignore[attr-defined]
+        self._ch_row._label_widget.configure(text=tr("analog.channel"))  # type: ignore[attr-defined]
+        self.buttons["scan"].update_button(text=tr("analog.scan"))
+        self.buttons["bars"].update_button(text=tr("analog.bars"))
+        self.buttons["copy_clip"].update_button(text=tr("analog.copy_clip"))
 
     def set_scan(self, rows: list[dict[str, Any]] | None) -> None:
         """Rows from AnalogController.scan_raceband, or None to close the card."""
@@ -301,11 +332,11 @@ class AnalogPage(Page):
         self.mhz.configure(text=f"{channel_freq_mhz(band, ch)} MHz")
         self.hint.configure(text=flow.tuner_note(m))
         self._power_action = "stop_analog" if live else "start_analog"
-        self.power.update_button(text="Stop Analog" if live else "Start Analog", enabled=free,
+        self.power.update_button(text=tr("analog.stop") if live else tr("analog.start"), enabled=free,
                                  kind="ghost" if offer else "main")
         self.bands.choose(band, enabled=free)
         self.channels.choose(str(ch), enabled=free)
-        self.buttons["record"].update_button(text="Stop recording" if m.live.recording else "Record",
+        self.buttons["record"].update_button(text=tr("analog.stop_rec") if m.live.recording else tr("analog.record"),
                                              kind="warn" if m.live.recording else "ghost")
         wanted = [self.buttons[a] for a in (("record", "copy_clip") if live else ("scan", "bars", "copy_clip"))]
         if wanted[0].master.pack_slaves() != wanted:
@@ -343,13 +374,13 @@ class StreamPage(Page):
         px = theme.px
         self._hero_action = "stream"
         self.hero, h = self._panel(22)
-        self.start = Button(h, theme, "Start streaming", lambda: act(self._hero_action))
+        self.start = Button(h, theme, tr("stream.start"), lambda: act(self._hero_action))
         self.start.pack(side="right", padx=(px(20), 0))
         words = frame(h)
         words.pack(side="left", fill="x", expand=True)
-        self.title = Text(words, "Stream your PC", theme.title, wrap=True)
+        self.title = Text(words, tr("stream.title"), theme.title, wrap=True)
         self.title.pack(anchor="w", fill="x")
-        self.sub = Text(words, START_SUB, theme.body, fg=SUB, wrap=True)
+        self.sub = Text(words, tr("stream.sub"), theme.body, fg=SUB, wrap=True)
         self.sub.pack(anchor="w", fill="x", pady=(px(4), 0))
 
         self.setup, s = self._panel(22)
@@ -364,29 +395,34 @@ class StreamPage(Page):
             b.pack(side="left", padx=(0, px(10)))
 
         self.settings, f = self._panel(10)
-        self.connection = Choice(self._line(f, "Connection", 92), theme,
+        self._conn_row = self._line(f, tr("stream.conn"), 108)
+        self.connection = Choice(self._conn_row, theme,
                                  [("rndis-tcp", "Fast", "25 to 30 ms. One-time setup."),
                                   ("usb-adb", "Plug and play", "About 10 ms slower. No setup.")],
                                  lambda v: change(transport_mode=v), height=58)
         rates = [("8M", "8", ""), ("12M", "12", ""), ("16M", "16", ""), ("20M", "20", "")]
         if cfg.bitrate not in [r[0] for r in rates]:
             rates.append((cfg.bitrate, flow.mbps(cfg.bitrate), ""))
-        self.rate = Choice(self._line(f, "Bitrate, Mbps", 92), theme, rates, lambda v: change(bitrate=v))
+        self._rate_row = self._line(f, tr("stream.bitrate"), 108)
+        self.rate = Choice(self._rate_row, theme, rates, lambda v: change(bitrate=v))
         count = max(1, monitors, cfg.output_idx + 1)
-        line = self._line(f, "Monitor", 92)
-        self.monitor = Choice(line, theme, [(str(i), str(i + 1), "") for i in range(count)],
+        self._mon_row = self._line(f, tr("stream.monitor"), 108)
+        self.monitor = Choice(self._mon_row, theme, [(str(i), str(i + 1), "") for i in range(count)],
                               lambda v: change(output_idx=int(v)))
         if count == 1:
-            line.pack_forget()
-        self.encoder = Select(self._line(f, "Encoder", 92), theme, lambda v: change(encoder_mode=v))
+            self._mon_row.pack_forget()
+        self._enc_row = self._line(f, tr("stream.encoder"), 108)
+        self.encoder = Select(self._enc_row, theme, lambda v: change(encoder_mode=v))
         for w in (self.connection, self.rate, self.monitor, self.encoder):
             w.pack(side="left", fill="x", expand=True)
         hud = frame(f)
         hud.pack(fill="x", pady=(px(16), px(8)))
         self.hud = Switch(hud, theme, lambda on: change(show_hud=on))
         self.hud.pack(side="right")
-        Text(hud, "Show battery and temperature", theme.bold).pack(anchor="w")
-        Text(hud, "Only on the goggles, not on your PC.", theme.small, fg=SUB).pack(anchor="w")
+        self._hud_title = Text(hud, tr("stream.hud_title"), theme.bold)
+        self._hud_title.pack(anchor="w")
+        self._hud_sub = Text(hud, tr("stream.hud_sub"), theme.small, fg=SUB)
+        self._hud_sub.pack(anchor="w")
 
         self.live, v = self._panel(20)
         grid = frame(v)
@@ -415,6 +451,14 @@ class StreamPage(Page):
             self.used[title].pack(side="right")
         Text(v, "Stop streaming to change these.", theme.label, fg=SUB).pack(anchor="w", pady=(px(10), 0))
 
+    def apply_language(self) -> None:
+        self._conn_row._label_widget.configure(text=tr("stream.conn"))  # type: ignore[attr-defined]
+        self._rate_row._label_widget.configure(text=tr("stream.bitrate"))  # type: ignore[attr-defined]
+        self._mon_row._label_widget.configure(text=tr("stream.monitor"))  # type: ignore[attr-defined]
+        self._enc_row._label_widget.configure(text=tr("stream.encoder"))  # type: ignore[attr-defined]
+        self._hud_title.configure(text=tr("stream.hud_title"))
+        self._hud_sub.configure(text=tr("stream.hud_sub"))
+
     def show_stats(self, stats: Any) -> None:
         for key, text in (("fps", f"{stats.fps:.0f}"), ("mbps", f"{stats.bitrate_mbps:.1f}"),
                           ("send", f"{stats.last_send_ms:.2f}"), ("frames", f"{stats.frames:,}")):
@@ -432,15 +476,15 @@ class StreamPage(Page):
         need_setup = fast and not m.fast_ready and not (on or stopping)
         self._hero_action = "stop_stream" if on or stopping else "stop_analog" if m.live.running else "stream"
         if on or stopping:
-            self.title.configure(text="Streaming your PC" if on else "Stopping")
+            self.title.configure(text=tr("stream.title"))
             self.sub.configure(text="Stopping brings the DJI screen back. Ctrl+Alt+S works too." if on else
                                "The DJI screen comes back in a few seconds.")
-            self.start.update_button(text="Stop streaming", enabled=on)
+            self.start.update_button(text=tr("stream.stop"), enabled=on)
         else:
-            self.title.configure(text="Stream your PC")
+            self.title.configure(text=tr("stream.title"))
             self.sub.configure(text="Stop Analog first. Only one of them can use the goggles' screen."
-                               if m.live.running else START_SUB)
-            self.start.update_button(text="Stop Analog" if m.live.running else "Start streaming", enabled=free)
+                               if m.live.running else tr("stream.sub"))
+            self.start.update_button(text=tr("stream.stop_analog") if m.live.running else tr("stream.start"), enabled=free)
         for b in self.setup_buttons:
             b.update_button(enabled=free)
         ready = "25 to 30 ms. Ready on this PC." if m.fast_ready else "25 to 30 ms. One-time setup."
@@ -474,18 +518,24 @@ class DevicePage(Page):
         *,
         on_o4_boost_apply: Callable[[str], None] | None = None,
         on_o4_boost_status: Callable[[], None] | None = None,
+        on_telemetry_refresh: Callable[[], None] | None = None,
+        on_stick_apply: Callable[[int], None] | None = None,
     ) -> None:
         super().__init__(parent, theme, act)
         self._on_o4_boost_apply = on_o4_boost_apply
         self._on_o4_boost_status = on_o4_boost_status
+        self._on_telemetry_refresh = on_telemetry_refresh
+        self._on_stick_apply = on_stick_apply
         self._o4_mode = "off"
+        self._stick_mode = "0"
 
         self.card, inner = self._panel(22)
         top = frame(inner)
         top.pack(fill="x", pady=(0, theme.px(16)))
-        self.check = small_button(top, theme, "Check again", lambda: act("refresh"))
+        self.check = small_button(top, theme, tr("dev.check"), lambda: act("refresh"))
         self.check.pack(side="right")
-        Text(top, "Device", theme.title).pack(side="left")
+        self._dev_title = Text(top, tr("dev.title"), theme.title)
+        self._dev_title.pack(side="left")
         self.rows = RowList(inner, theme, act)
         self.rows.pack(fill="x")
 
@@ -496,15 +546,11 @@ class DevicePage(Page):
         o4_top.pack(fill="x")
         o4_words = frame(o4_top)
         o4_words.pack(side="left", fill="x", expand=True)
-        Text(o4_words, "O4 Race Mode Boost (Test-Schalter)", theme.bold).pack(anchor="w")
-        Text(
-            o4_words,
-            "100 % RAM-only (/data/local/tmp) — kein /system- oder /vendor-Eingriff, nach Brillen-Neustart automatisch Stock.",
-            theme.small,
-            fg=OK,
-            wrap=True,
-        ).pack(anchor="w", fill="x", pady=(px(2), 0))
-        self.o4_check_btn = small_button(o4_top, theme, "Live-Status", self._o4_status_clicked)
+        self._o4_title = Text(o4_words, tr("dev.o4_title"), theme.bold)
+        self._o4_title.pack(anchor="w")
+        self._o4_sub = Text(o4_words, tr("dev.o4_sub"), theme.small, fg=OK, wrap=True)
+        self._o4_sub.pack(anchor="w", fill="x", pady=(px(2), 0))
+        self.o4_check_btn = small_button(o4_top, theme, tr("dev.o4_live"), self._o4_status_clicked)
         self.o4_check_btn.pack(side="right", padx=(px(10), 0))
 
         self.o4_choice = Choice(
@@ -522,9 +568,9 @@ class DevicePage(Page):
 
         o4_btns = frame(o4_in)
         o4_btns.pack(fill="x")
-        self.o4_apply_btn = Button(o4_btns, theme, "Modus anwenden", self._o4_apply_clicked)
+        self.o4_apply_btn = Button(o4_btns, theme, tr("dev.o4_apply"), self._o4_apply_clicked)
         self.o4_apply_btn.pack(side="left", padx=(0, px(10)))
-        self.o4_stock_btn = small_button(o4_btns, theme, "Sofort zurück auf Stock", self._o4_restore_clicked)
+        self.o4_stock_btn = small_button(o4_btns, theme, tr("dev.o4_stock"), self._o4_restore_clicked)
         self.o4_stock_btn.pack(side="left")
 
         self._o4_status_lbl = Text(
@@ -535,6 +581,61 @@ class DevicePage(Page):
             wrap=True,
         )
         self._o4_status_lbl.pack(anchor="w", fill="x", pady=(px(10), 0))
+
+        # ---- Live Telemetry & 5D-Stick Orientation Card ----
+        self.telem_card, t_in = self._panel(18)
+        t_top = frame(t_in)
+        t_top.pack(fill="x")
+        t_words = frame(t_top)
+        t_words.pack(side="left", fill="x", expand=True)
+        self._telem_title = Text(t_words, tr("dev.telem_title"), theme.bold)
+        self._telem_title.pack(anchor="w")
+        self._telem_sub = Text(t_words, tr("dev.telem_sub"), theme.small, fg=SUB, wrap=True)
+        self._telem_sub.pack(anchor="w", fill="x", pady=(px(2), 0))
+        self.telem_btn = small_button(t_top, theme, tr("dev.telem_refresh"), self._telem_clicked)
+        self.telem_btn.pack(side="right", padx=(px(10), 0))
+
+        t_grid = frame(t_in)
+        t_grid.pack(fill="x", pady=(px(12), px(10)))
+        self._telem_vals: dict[str, Text] = {}
+        self._telem_subs: dict[str, Text] = {}
+        self._telem_lbls: dict[str, Text] = {}
+        for i, (key, i18n_key) in enumerate((
+            ("lat", "dev.telem_lat"),
+            ("crt", "dev.telem_crt"),
+            ("lcd", "dev.telem_lcd"),
+            ("mode", "dev.telem_mode"),
+        )):
+            t_grid.grid_columnconfigure(i % 2, weight=1, uniform="tstat")
+            tile = Box(t_grid, theme, bg=SOFT, outside=CARD, radius=14)
+            tile.grid(row=i // 2, column=i % 2, sticky="ew",
+                      padx=(px(10) if i % 2 else 0, 0), pady=(px(10) if i > 1 else 0, 0))
+            ti = frame(tile)
+            ti.pack(fill="x", padx=px(16), pady=px(12))
+            lbl = Text(ti, tr(i18n_key), theme.small, fg=SUB)
+            lbl.pack(anchor="w")
+            val = Text(ti, "–", theme.bold, fg=FG)
+            val.pack(anchor="w", pady=(px(2), 0))
+            sub = Text(ti, "", theme.small, fg=SUB, wrap=True)
+            sub.pack(anchor="w")
+            self._telem_lbls[key] = lbl
+            self._telem_vals[key] = val
+            self._telem_subs[key] = sub
+
+        self._stick_row = self._line(t_in, tr("dev.stick_label"), 118)
+        self.stick_choice = Choice(
+            self._stick_row,
+            theme,
+            [("0", tr("dev.stick_0"), ""), ("1", tr("dev.stick_1"), ""), ("2", tr("dev.stick_2"), "")],
+            self._stick_pick,
+        )
+        self.stick_choice.pack(side="left", fill="x", expand=True)
+        self.stick_choice.choose("0")
+        self.stick_apply_btn = small_button(self._stick_row, theme, tr("dev.stick_apply"), self._stick_apply_clicked)
+        self.stick_apply_btn.pack(side="right", padx=(px(10), 0))
+
+        self._telem_note = Text(t_in, tr("dev.telem_idle"), theme.small, fg=SUB, wrap=True)
+        self._telem_note.pack(anchor="w", fill="x", pady=(px(10), 0))
 
         self.uninstall = StripCard(self.home.body, theme, act)
 
@@ -569,10 +670,62 @@ class DevicePage(Page):
             self.o4_choice.choose(status.mode_key)
             self._o4_pick_mode(status.mode_key)
 
+    def _telem_clicked(self) -> None:
+        if self._on_telemetry_refresh:
+            self._telem_note.configure(text=tr("dev.checking"), fg=SUB)
+            self._on_telemetry_refresh()
+
+    def _stick_pick(self, key: str) -> None:
+        self._stick_mode = key
+
+    def _stick_apply_clicked(self) -> None:
+        if self._on_stick_apply:
+            self._telem_note.configure(text=tr("dev.checking"), fg=SUB)
+            self._on_stick_apply(int(self._stick_mode))
+
+    def set_telemetry(self, t: LiveTelemetry) -> None:
+        if not t.connected:
+            self._telem_note.configure(text=t.error or tr("top.no_goggles"), fg=AMBER)
+            return
+        for key, (val, sub) in (
+            ("lat", t.latency_tile),
+            ("crt", t.crt_tile),
+            ("lcd", t.lcd_tile),
+            ("mode", t.mode_tile),
+        ):
+            self._telem_vals[key].configure(text=val, fg=OK if val != "–" else FG)
+            self._telem_subs[key].configure(text=sub)
+        self._stick_mode = str(t.stick_invert)
+        self.stick_choice.choose(self._stick_mode)
+        extra = f" · {t.freq_mhz} MHz · {t.rssi_db} dB · Sync {t.hsync_pct}%" if t.freq_mhz is not None else ""
+        self._telem_note.configure(text=f"Live {t.headset_label} OK{extra}", fg=OK)
+
+    def set_stick_feedback(self, text: str, *, ok: bool = True) -> None:
+        self._telem_note.configure(text=text, fg=OK if ok else AMBER)
+
+    def apply_language(self) -> None:
+        self._dev_title.configure(text=tr("dev.title"))
+        self._o4_title.configure(text=tr("dev.o4_title"))
+        self._o4_sub.configure(text=tr("dev.o4_sub"))
+        self.o4_check_btn.update_button(text=tr("dev.o4_live"))
+        self.o4_apply_btn.update_button(text=tr("dev.o4_apply"))
+        self.o4_stock_btn.update_button(text=tr("dev.o4_stock"))
+        self._telem_title.configure(text=tr("dev.telem_title"))
+        self._telem_sub.configure(text=tr("dev.telem_sub"))
+        self.telem_btn.update_button(text=tr("dev.telem_refresh"))
+        self._telem_lbls["lat"].configure(text=tr("dev.telem_lat"))
+        self._telem_lbls["crt"].configure(text=tr("dev.telem_crt"))
+        self._telem_lbls["lcd"].configure(text=tr("dev.telem_lcd"))
+        self._telem_lbls["mode"].configure(text=tr("dev.telem_mode"))
+        self._stick_row._label_widget.configure(text=tr("dev.stick_label"))  # type: ignore[attr-defined]
+        self.stick_apply_btn.update_button(text=tr("dev.stick_apply"))
+        for k in ("0", "1", "2"):
+            self.stick_choice.chips[k].update_button(text=tr(f"dev.stick_{k}"))
+
     def show(self, m: Model, cfg: StreamConfig) -> None:
         if not self._present(m, flow.device_view(m)):
             return
-        self.check.update_button(text="Checking" if m.connect == "read" else "Check again",
+        self.check.update_button(text=tr("dev.checking") if m.connect == "read" else tr("dev.check"),
                                  enabled=flow.allowed(m, "refresh"))
         self.rows.show(flow.device_rows(m), lambda a: flow.allowed(m, a))
         free = not m.working
@@ -580,9 +733,12 @@ class DevicePage(Page):
         self.o4_apply_btn.update_button(enabled=free)
         self.o4_stock_btn.update_button(enabled=free)
         self.o4_check_btn.update_button(enabled=free)
+        self.telem_btn.update_button(enabled=free)
+        self.stick_choice.choose(self._stick_mode, enabled=free)
+        self.stick_apply_btn.update_button(enabled=free)
         self.uninstall.show(UNINSTALL, m)
         stack(
-            [(self.card, True), (self.o4_card, True), (self.uninstall, m.goggles is not None)],
+            [(self.card, True), (self.o4_card, True), (self.telem_card, True), (self.uninstall, m.goggles is not None)],
             self.theme.px(GAP),
         )
 
@@ -606,10 +762,11 @@ class LogsPage(Page):
         inner.pack(fill="both", expand=True, padx=px(28), pady=px(26))
         top = frame(inner)
         top.pack(fill="x")
-        Text(top, "Logs", theme.title).pack(side="left")
+        self._logs_title = Text(top, tr("logs.title"), theme.title)
+        self._logs_title.pack(side="left")
         self.tabs = {
-            key: small_button(top, theme, text, lambda k=key: self.pick(k), "tab")
-            for key, text in (("goggles", "Goggles"), ("pc", "This PC"))
+            key: small_button(top, theme, tr(k), lambda x=key: self.pick(x), "tab")
+            for key, k in (("goggles", "logs.goggles"), ("pc", "logs.pc"))
         }
         for tab in self.tabs.values():
             tab.pack(side="right", padx=(px(6), 0))
@@ -619,9 +776,10 @@ class LogsPage(Page):
              "help.", theme.label, fg=SUB, wrap=True).pack(anchor="w", fill="x", pady=(px(14), px(14)))
         line = frame(foot)
         line.pack(fill="x")
-        self.report = Button(line, theme, "Save report", lambda: act("report"))
-        for b in (self.report, Button(line, theme, "Open folder", lambda: act("open_logs"), kind="ghost"),
-                  Button(line, theme, "Clear", lambda: act("clear_logs"), kind="ghost")):
+        self.report = Button(line, theme, tr("logs.save"), lambda: act("report"))
+        self._folder_btn = Button(line, theme, tr("logs.folder"), lambda: act("open_logs"), kind="ghost")
+        self._clear_btn = Button(line, theme, tr("logs.clear"), lambda: act("clear_logs"), kind="ghost")
+        for b in (self.report, self._folder_btn, self._clear_btn):
             b.pack(side="left", padx=(0, px(10)))
         well = Box(inner, theme, bg=SOFT, outside=CARD, radius=16)
         well.pack(fill="both", expand=True, pady=(px(16), 0))
@@ -677,6 +835,14 @@ class LogsPage(Page):
     def clear(self) -> None:
         self.lines = []
         self.pick("pc")
+
+    def apply_language(self) -> None:
+        self._logs_title.configure(text=tr("logs.title"))
+        self.tabs["goggles"].update_button(text=tr("logs.goggles"))
+        self.tabs["pc"].update_button(text=tr("logs.pc"))
+        self.report.update_button(text=tr("logs.save"))
+        self._folder_btn.update_button(text=tr("logs.folder"))
+        self._clear_btn.update_button(text=tr("logs.clear"))
 
     def show(self, m: Model, cfg: StreamConfig) -> None:
         self._present(m, None)

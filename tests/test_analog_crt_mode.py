@@ -91,6 +91,55 @@ int main(void) {
     assert(N3_CRT_PAL_PERIOD_US == 20000u);
     assert(N3_CRT_NTSC_TARGET_US >= 4500 && N3_CRT_NTSC_TARGET_US <= 8000);
     assert(N3_CRT_PAL_TARGET_US >= 5000 && N3_CRT_PAL_TARGET_US <= 9500);
+
+    /* Closed-loop adaptive CRT pacer:
+     * 1) Steady camera starting at phase=6200 us (+2233 us slack) tightens cleanly down to ~4900 us
+     *    (~3.47 ms after line 0) with 0 late fields!
+     * 2) 30-minute crystal drift (+0.42 ms/min = +7 us/s) stays locked inside [350, 1600] us with
+     *    0 late fields and 0 relock blackouts!
+     * 3) Sudden +1.5 ms camera jitter backs off within 1 s and increases wait so it never oscillates! */
+    n3_crt_pacer p;
+    n3_crt_pacer_init(&p);
+    double phase = (double)N3_CRT_NTSC_TARGET_US; /* 6200 us */
+    uint32_t total_steps = 0, total_lates = 0;
+    for (int sec = 0; sec < 1800; ++sec) {
+        for (int f = 0; f < 60; ++f) {
+            /* Camera drifts +7 us/sec (+0.42 ms/min); Strip 0 done at line0+3250, commit at end+1800 */
+            phase -= 7.0 / 60.0;
+            uint64_t vs = 1000000ull + (uint64_t)sec * 1000980ull + (uint64_t)f * 16683ull;
+            /* t_field_end(N) = vs + (16683 - phase); finish = end + 1800; strip0 = (end - 15253) + 3250 */
+            uint64_t field_end = (uint64_t)((double)vs + 16683.0 - phase);
+            uint64_t finish = field_end + 1800u;
+            uint64_t strip0 = field_end - 15253u + 3250u;
+            int32_t slack = n3_crt_field_slack_us(vs, strip0, finish);
+            if (slack < 0) total_lates++;
+            int step = n3_crt_pace_step(&p, slack);
+            if (step != 0) {
+                phase += (double)step;
+                total_steps++;
+            }
+        }
+    }
+    assert(total_lates == 0);
+    assert(total_steps >= 10 && total_steps <= 40);
+    assert(phase >= 4500.0 && phase <= 5800.0); /* tightened & held well below 6200 us! */
+
+    /* Jittery camera: 1.5 ms spikes right after tightening triggers backoff & wait doubling */
+    n3_crt_pacer pj;
+    n3_crt_pacer_init(&pj);
+    int tightened = 0, backed_off = 0;
+    uint32_t wait_before = pj.wait;
+    for (int sec = 0; sec < 30 && !backed_off; ++sec) {
+        for (int f = 0; f < 60; ++f) {
+            int32_t slack = !tightened ? 1900 : (f == 10 ? 100 : 1200);
+            int step = n3_crt_pace_step(&pj, slack);
+            if (step < 0) { tightened = 1; pj.rest = 0; } /* fast-forward rest */
+            if (step > 0) { backed_off = 1; }
+        }
+    }
+    assert(tightened && backed_off);
+    assert(pj.wait > wait_before);
+
     puts("crt_harness: PASS");
     return 0;
 }
@@ -112,6 +161,7 @@ def test_crt_wiring_across_daemon_renderer_menu_and_pc_ui() -> None:
     disp_c = (SDR_DIR / "n3_analog_disp.c").read_text(encoding="utf-8")
     menu_h = (SDR_DIR / "n3_menu.h").read_text(encoding="utf-8")
     phase_h = (SDR_DIR / "n3_lcd_phase.h").read_text(encoding="utf-8")
+    regs_h = (SDR_DIR / "n3_lcd_regs.h").read_text(encoding="utf-8")
     scale_h = (SDR_DIR / "n3_scale_yuv.h").read_text(encoding="utf-8")
     boost_h = (SDR_DIR / "n3_analog_boost.h").read_text(encoding="utf-8")
     bridge_h = (SDR_DIR / "n3_ext_bridge.h").read_text(encoding="utf-8")
@@ -129,15 +179,21 @@ def test_crt_wiring_across_daemon_renderer_menu_and_pc_ui() -> None:
     assert "CVBS_CFG_EXT_MAGIC2" in daemon_c
     assert "c.zero_comb" in daemon_c
 
-    # 3. Menu + Boost profile + PC UI parity
+    # 3. Menu + Boost profile + PC UI parity + 4-tap Catmull-Rom horizontal sharpness preserved
     assert "LOW_LATENCY_CRT" in menu_h
     assert "ANALOG_BOOST_CRT_RACE" in boost_h
     assert "LOW_LATENCY_CRT" in bridge_h
     assert "LOW_LATENCY_CRT" in disp_c
     assert "n3_crt.h" in disp_c
+    assert "n3_crt_pace_step" in disp_c
+    assert "yuv_geom[par].hlinear = 0;" in disp_c
     assert "mono_uv_skip" in scale_h
 
-    # 4. Safe PAL 50.00 Hz ioctl phase lock (never touches 148500 kHz pixel clock PLL!)
+    # 4. Zero-gap LCD register micro-stepping (2145x1156 / 2145x1154) & safe PAL 50.00 Hz ioctl
+    assert "N3_REGS_MOVING" in regs_h
+    assert "1156" in regs_h and "1154" in regs_h
+    assert "n3_lcd_step(" in phase_h
+    assert "n3_lcd_move(" in phase_h
     assert "N3_LCD_PAL_US" in phase_h
     assert "1350" in phase_h
     assert "no_pal_50hz" in phase_h

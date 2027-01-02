@@ -7,22 +7,53 @@ import tkinter as tk
 from typing import Callable, Sequence
 
 from . import sprites
-from .theme import BG, BLUE, CARD, FG, INK, INK_BLUE, INK_RED, LINE, MUTED, RAISE, RED, SOFT, SUB, Theme, blend
+from .theme import (
+    ACCENT,
+    BG,
+    BLUE,
+    CARD,
+    FG,
+    INK,
+    INK_BLUE,
+    INK_RED,
+    INK_WHITE,
+    LINE,
+    MUTED,
+    RAISE,
+    RED,
+    SIDE_BG,
+    SOFT,
+    SUB,
+    Theme,
+    blend,
+)
 
 Command = Callable[[], None]
 
 
 class Box(tk.Frame):
-    """A filled area with rounded corners."""
+    """A Stealth Clean elevated card with subtle 1 px hairline border."""
 
-    def __init__(self, parent: tk.Misc, theme: Theme, *, bg: str = CARD, outside: str = BG, radius: int = 20) -> None:
-        super().__init__(parent, bg=bg, bd=0, highlightthickness=0)
+    def __init__(self, parent: tk.Misc, theme: Theme, *, bg: str = CARD, outside: str = BG, radius: int = 12,
+                 border: str = LINE) -> None:
+        super().__init__(parent, bg=bg, bd=0, highlightthickness=1, highlightbackground=border, highlightcolor=border)
         self.theme = theme
-        r = theme.px(radius)
-        for where, relx, rely in (("nw", 0, 0), ("ne", 1, 0), ("sw", 0, 1), ("se", 1, 1)):
-            tk.Label(self, image=theme.corner(r, bg, outside, where), bd=0, bg=bg, highlightthickness=0).place(
-                relx=relx, rely=rely, anchor=where  # type: ignore[arg-type]
-            )
+
+
+class PrismMark(tk.Canvas):
+    """Crisp vector BRIGHT monolith prism emblem with Signal Red light beam (Design 4 v2)."""
+
+    def __init__(self, parent: tk.Misc, theme: Theme, *, size: int = 24) -> None:
+        s = theme.px(size)
+        super().__init__(parent, width=s, height=s, bg=parent["bg"], bd=0, highlightthickness=0)
+        k = s / 32.0
+        self.create_line(20 * k, 15 * k, 30 * k, 9 * k, fill=ACCENT, width=max(1.5, 2.0 * k), capstyle="round")
+        self.create_polygon(
+            16 * k, 3 * k, 27 * k, 21 * k, 16 * k, 29 * k, 5 * k, 21 * k,
+            fill="#0B0B0D", outline=FG, width=max(1.2, 1.5 * k),
+        )
+        self.create_line(16 * k, 3 * k, 16 * k, 29 * k, fill="#3E3E48", width=max(1.0, k))
+        self.create_line(5 * k, 21 * k, 27 * k, 21 * k, fill="#3E3E48", width=max(1.0, k))
 
 
 def frame(parent: tk.Misc) -> tk.Frame:
@@ -48,18 +79,18 @@ class Text(tk.Label):
 
 
 _KINDS = {  # fill, text
-    "main": (FG, INK), "ghost": (RAISE, FG), "danger": (RED, INK_RED), "warn": (RAISE, RED),
-    "chip": (SOFT, FG), "chip_on": (BLUE, INK_BLUE), "nav": (BG, SUB), "nav_on": (RAISE, FG),
-    "tab": (CARD, SUB), "tab_on": (RAISE, FG),
+    "main": (ACCENT, INK), "white": (FG, INK_WHITE), "ghost": (RAISE, FG), "danger": (RED, INK_RED),
+    "warn": (RAISE, RED), "chip": (SOFT, FG), "chip_on": (BLUE, INK_BLUE), "nav": (SIDE_BG, SUB),
+    "nav_on": ("#15151A", FG), "tab": (CARD, SUB), "tab_on": (FG, INK_WHITE),
 }
 
 
 class Button(tk.Canvas):
-    """A rounded button. Works with mouse, Tab, Space and Enter."""
+    """A crisp industrial rounded button (Design 4 v2). Works with mouse, Tab, Space and Enter."""
 
     def __init__(
         self, parent: tk.Misc, theme: Theme, text: str, command: Command | None = None, *, kind: str = "main",
-        height: int = 46, pad: int = 22, radius: int | None = None, font: tuple[str, int] | None = None,
+        height: int = 44, pad: int = 20, radius: int | None = 8, font: tuple[str, int] | None = None,
         detail: str = "", left: bool = False,
     ) -> None:
         self.theme = theme
@@ -135,21 +166,27 @@ class Button(tk.Canvas):
         self.delete("all")
         fill, ink = _KINDS[self.kind]
         if not self.enabled:
-            fill, ink = (SOFT if self.kind in ("main", "ghost", "danger", "warn") else fill), MUTED
+            fill, ink = (SOFT if self.kind in ("main", "white", "ghost", "danger", "warn") else fill), MUTED
         elif self._down or self._hover:
-            towards = "#000000" if self.kind in ("main", "danger", "chip_on") else "#ffffff"
-            fill = blend(fill, towards, 0.14 if self._down else 0.07)
+            towards = "#000000" if self.kind in ("main", "white", "danger", "chip_on", "tab_on") else "#ffffff"
+            fill = blend(fill, towards, 0.16 if self._down else 0.08)
         inset = 0
         if self._ring and self.enabled:
             inset = self.theme.px(2)
-            self._pill(0, BLUE if fill != BLUE else FG, str(self["bg"]))
-        self._pill(inset, fill, (BLUE if fill != BLUE else FG) if inset else str(self["bg"]))
+            self._pill(0, ACCENT if fill != ACCENT else FG, str(self["bg"]))
+        elif self.kind in ("ghost", "chip", "warn", "nav_on") and self.enabled:
+            inset = 1
+            self._pill(0, "#2E2E38", str(self["bg"]))
+        self._pill(inset, fill, ("#2E2E38" if (inset == 1 and not self._ring) else (ACCENT if fill != ACCENT else FG)) if inset else str(self["bg"]))
         w, h = self.winfo_width(), self._h
+        if self.kind == "nav_on":
+            bar_w = max(3, self.theme.px(3))
+            self.create_rectangle(0, self.theme.px(4), bar_w, h - self.theme.px(4), fill=ACCENT, width=0)
         x, anchor = (self._pad, "w") if self.left else (w // 2, "center")
         if self.detail:
             gap = self.theme.px(10)
             self.create_text(x, h // 2 - gap, text=self.text, font=self._font, fill=ink, anchor=anchor)  # type: ignore[arg-type]
-            dim = ink if self.kind == "chip_on" or not self.enabled else SUB
+            dim = "#52525B" if self.kind == "chip_on" else (MUTED if not self.enabled else SUB)
             self.create_text(x, h // 2 + gap, text=self.detail, font=self.theme.small, fill=dim, anchor=anchor)  # type: ignore[arg-type]
         else:
             self.create_text(x, h // 2, text=self.text, font=self._font, fill=ink, anchor=anchor)  # type: ignore[arg-type]
@@ -236,7 +273,7 @@ class Switch(tk.Canvas):
     def show(self, on: bool) -> None:
         self.on = on
         self.delete("all")
-        track = BLUE if on else "#4a4e56"
+        track = ACCENT if on else "#272730"
         self._round(0, 0, self._wide, self._high, track, str(self["bg"]))
         m, d = self.theme.px(4), self._high - 2 * self.theme.px(4)
         d -= d % 2

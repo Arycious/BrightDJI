@@ -16,7 +16,7 @@ typedef enum { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE
                SET_BRIGHTNESS, SET_CONTRAST, SET_SHARPNESS, SET_GAMMA, SET_DESPIKE, SET_MONO_COMB,
                /* Advanced: radio bandwidth for the next start, and the two weak-signal decoder filters */
                SET_RF_BW, SET_CHROMA_SMOOTH, SET_WEAK_ADAPT, SET_LOW_LATENCY,
-               SET_PHONE_STREAM, SET_ANALOG_BOOST,
+               SET_PHONE_STREAM, SET_ANALOG_BOOST, SET_STICK,
                SET_COUNT } menu_setting_t;
 typedef enum { ACT_NONE, ACT_TUNE, ACT_SCAN, ACT_LEAVE, ACT_RECORD, ACT_SET,
                ACT_CLIPS_LIST, ACT_CLIP_STEP, ACT_CLIP_PLAY } menu_act_t;
@@ -66,7 +66,7 @@ static const menu_row_t k_page_picture[] = { { SET_BRIGHTNESS, SET_CONTRAST }, {
 static const menu_row_t k_page_filters[] = { { SET_DESPIKE, SET_MONO_COMB }, { SET_CHROMA_SMOOTH, SET_WEAK_ADAPT },
                                              { SET_PHONE_STREAM, SET_ANALOG_BOOST }, { TILE_BACK, TILE_NONE } };
 static const menu_row_t k_page_receiver[] = { { SET_ANTENNA, SET_DECODER }, { SET_AUTOLEVEL, SET_VSIGN },
-                                              { SET_RF_BW, TILE_NONE }, { TILE_BACK, TILE_NONE } };
+                                              { SET_RF_BW, TILE_NONE }, { TILE_BACK, SET_STICK } };
 static const menu_row_t k_page_ask[] = { { TILE_STAY, TILE_YES } };
 static const menu_row_t k_page_nostick[] = { { TILE_RECORD, TILE_NONE } };
 

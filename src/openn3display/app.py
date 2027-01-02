@@ -21,17 +21,38 @@ from tkinter import messagebox
 import traceback
 from typing import Any, Callable
 
-from . import __app_name__, __version__, update
+from . import __app_name__, __version__, i18n, update
 from .analog import AnalogController
 from .config import StreamConfig, load_settings, save_settings
 from .custom_osd import OsdConfig, load_local_osd_config, sync_osd_to_goggles
 from .device import DeviceController, stop_bundled_adb_server
 from .diagnostics import RotatingLogWriter, export_support_bundle, log_file_path
+from .ecosystem_radar import (
+    WALKSNAIL_SUBSYSTEMS,
+    check_ecosystem_updates,
+    format_radar_summary,
+    format_walksnail_radar_summary,
+)
 from .flow import Live, Model, Strip, app_update_notice, device_rows, last_line, side
 from .gpu_probe import detect_best_encoder
 from .hotkey import GlobalHotkey
+from .i18n import tr
 from .install import MIN_BATTERY, Goggles, Installer, Outcome, steps
+from .g2_stock_bridge import G2StockBridgeWorker
+from .goggles_3 import detect_goggles_3, enable_goggles3_session_adb, sync_font_to_goggles_3
+from .goggles_detect import detect_primary_goggle
+from .goggles_v2 import detect_goggles_v2, set_v2_msp_osd_dvr_recording, sync_4page_font_to_goggles_v2
 from .o4_race_boost import apply_o4_boost_mode, read_o4_boost_status
+from .rmvt_live_out import RmvtLiveViewer
+from .telemetry import read_live_telemetry, write_stick_invert
+from .startup_sound import (
+    StartupSoundConfig,
+    install_boot_logo_on_goggles,
+    install_startup_sound_on_goggles,
+    restore_stock_boot_logo_on_goggles,
+    restore_stock_startup_sound_on_goggles,
+    test_play_startup_sound_on_goggles,
+)
 from .integra import (
     apply_integra_analog_latency_patch,
     detect_integra,
@@ -48,11 +69,18 @@ from .streamer import StreamStats, StreamWorker
 from .ui.integra_page import IntegraPage
 from .ui.osd_page import OsdPage
 from .ui.pages import AnalogPage, DevicePage, LogsPage, Page, SidePanel, StreamPage
-from .ui.theme import BG, Theme, make_dpi_aware
-from .ui.widgets import Button, Text
+from .ui.walksnail_page import WalksnailPage
+from .ui.theme import BG, CARD, FG, LINE, OK, SIDE_BG, SOFT, SUB, Theme, make_dpi_aware
+from .ui.widgets import Box, Button, PrismMark, Text
 from .usb_state import UsbState, goggles_on_usb
+from .walksnail import (
+    WalksnailConfig,
+    install_and_save_walksnail_on_n3,
+    read_walksnail_live_from_n3,
+    trigger_walksnail_action_on_n3,
+)
 
-PAGES = ("Analog", "OSD", "Integra", "Stream", "Device", "Logs")
+PAGES = ("Analog", "Walksnail", "OSD", "Brillen", "Stream", "Device", "Logs")
 WATCH_MS = 1500
 CLIPS_DIR = Path.home() / "Videos" / "OpenN3Display"
 
@@ -91,20 +119,22 @@ def monitor_count() -> int:
 class OpenN3DisplayApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title(f"{__app_name__} v{__version__}")
+        self.title(f"BrightDJI ({__app_name__}) v{__version__}")
         self.configure(bg=BG)
         self.theme = Theme(self)
         px = self.theme.px
-        # Leave room for the title bar and the taskbar; pages scroll when they don't fit.
-        width, height = min(px(880), self.winfo_screenwidth()), min(px(670), self.winfo_screenheight() - px(90))
+        # Spacious BrightPV Stealth Clean window dimensions; pages scroll cleanly on smaller screens.
+        width = min(px(1160), max(px(860), self.winfo_screenwidth() - px(40)))
+        height = min(px(780), max(px(580), self.winfo_screenheight() - px(90)))
         self.geometry(f"{width}x{height}")
-        self.minsize(width, min(height, px(520)))
+        self.minsize(min(width, px(880)), min(height, px(560)))
         self._dark_title_bar()
 
         settings_warnings: list[str] = []
         self.cfg = load_settings(on_warn=settings_warnings.append)
         self.cfg.receiver_backend = "video0"
         self.cfg.auto_start_device = self.cfg.auto_enable_adb = True
+        i18n.set_language(self.cfg.language)
 
         self._destroyed = False
         self._log_queue: queue.Queue[str] = queue.Queue(maxsize=500)
@@ -114,6 +144,8 @@ class OpenN3DisplayApp(tk.Tk):
             self._log(f"WARNING: {warn}")
         self._stats_queue: queue.Queue[StreamStats] = queue.Queue(maxsize=16)
         self._stream_worker: StreamWorker | None = None
+        self._rmvt_viewer = RmvtLiveViewer(on_log=self._log)
+        self._g2_bridge = G2StockBridgeWorker(on_log=self._log)
         self._started_device = False
         self._fsm = StateMachine()
         self._tasks = DeviceTaskRunner(self._fsm, on_bg_error=self._log)
@@ -166,26 +198,95 @@ class OpenN3DisplayApp(tk.Tk):
 
     def _build_ui(self) -> None:
         t, px = self.theme, self.theme.px
-        header = tk.Frame(self, bg=BG, height=px(64))
-        header.pack(fill="x", padx=(px(24), px(16)))
+
+        # ---- Topbar (Design 4 v2: BRIGHT Prism Mark + Wordmark + Live Goggle Pill + 10-Language Switcher) ----
+        header = tk.Frame(self, bg=SIDE_BG, height=px(58))
+        header.pack(fill="x")
         header.pack_propagate(False)
-        Text(header, __app_name__, t.name).pack(side="left")
-        self._nav: dict[str, Button] = {}
-        nav = tk.Frame(header, bg=BG)
-        nav.pack(side="right")
-        for name in PAGES:
-            b = Button(nav, t, name, lambda n=name: self._select_page(n), kind="nav", height=44, pad=14,
-                       font=t.label_bold)
-            b.pack(side="left", padx=(px(2), 0))
-            self._nav[name] = b
+        tk.Frame(self, bg=LINE, height=1, bd=0).pack(fill="x")
+
+        brand = tk.Frame(header, bg=SIDE_BG)
+        brand.pack(side="left", padx=(px(20), 0))
+        PrismMark(brand, t, size=24).pack(side="left", padx=(0, px(10)))
+        Text(brand, "BRIGHTDJI", t.name, fg=FG).pack(side="left")
+        self._top_safe_lbl = Text(brand, "  ·  " + tr("top.safe_badge"), t.small, fg=OK)
+        self._top_safe_lbl.pack(side="left", padx=(px(8), 0))
+
+        top_right = tk.Frame(header, bg=SIDE_BG)
+        top_right.pack(side="right", padx=(0, px(18)))
+
+        self._lang_btn = Button(
+            top_right, t, f"🌐 {i18n.language_display()} ▾", self._open_language_menu,
+            kind="ghost", height=36, pad=14, radius=8, font=t.small_bold,
+        )
+        self._lang_btn.pack(side="right", padx=(px(10), 0))
+        self._lang_menu = tk.Menu(
+            self, tearoff=False, bg=SOFT, fg=FG, activebackground=FG, activeforeground="#050507",
+            font=t.label, bd=0, relief="flat", activeborderwidth=0,
+        )
+        self._rebuild_lang_menu()
+
+        gchip = Box(top_right, t, bg=SOFT, outside=SIDE_BG, radius=8)
+        gchip.pack(side="right")
+        gchip_in = tk.Frame(gchip, bg=SOFT)
+        gchip_in.pack(padx=px(12), pady=px(6))
+        self._top_dot = tk.Label(gchip_in, text="●", bg=SOFT, fg=SUB, font=t.small_bold, bd=0)
+        self._top_dot.pack(side="left", padx=(0, px(6)))
+        self._top_goggle_lbl = Text(gchip_in, tr("top.no_goggles"), t.small_bold, fg=FG)
+        self._top_goggle_lbl.pack(side="left")
+
+        # Persistent non-blocking GitHub Release update pill (shown only when a newer BrightDJI release is found)
+        self._top_update_btn = Button(
+            top_right, t, "", self._on_app_update,
+            kind="main", height=36, pad=14, radius=8, font=t.small_bold,
+        )
+
+        # ---- Main Shell: Left Stealth Sidebar (Nav + Compact SidePanel) + Spacious Content Holder ----
         self._main = tk.Frame(self, bg=BG)
         self._main.pack(fill="both", expand=True)
-        self._side = SidePanel(self._main, t)
-        self._side.pack(side="left", fill="y", padx=(px(16), 0), pady=(0, px(16)))
+
+        sidebar = tk.Frame(self._main, bg=SIDE_BG, width=px(244))
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+        tk.Frame(self._main, bg=LINE, width=1, bd=0).pack(side="left", fill="y")
+
+        nav_wrap = tk.Frame(sidebar, bg=SIDE_BG)
+        nav_wrap.pack(fill="x", padx=px(12), pady=(px(16), px(8)))
+        self._nav: dict[str, Button] = {}
+        self._nav_grp_fly = Text(nav_wrap, tr("nav.group.fly"), t.micro, fg=SUB)
+        self._nav_grp_sys = Text(nav_wrap, tr("nav.group.sys"), t.micro, fg=SUB)
+        for idx, name in enumerate(PAGES):
+            if idx == 0:
+                self._nav_grp_fly.pack(anchor="w", padx=px(10), pady=(0, px(6)))
+            elif idx == 4:
+                self._nav_grp_sys.pack(anchor="w", padx=px(10), pady=(px(14), px(6)))
+            b = Button(
+                nav_wrap, t, tr(f"nav.{name}"), lambda n=name: self._select_page(n),
+                kind="nav", height=40, pad=14, radius=8, font=t.label_bold, left=True,
+            )
+            b.pack(fill="x", pady=px(2))
+            self._nav[name] = b
+
+        side_wrap = tk.Frame(sidebar, bg=SIDE_BG)
+        side_wrap.pack(side="bottom", fill="x", padx=px(12), pady=(px(8), px(14)))
+        self._side = SidePanel(side_wrap, t)
+        self._side.pack(fill="x")
+
         self._holder = tk.Frame(self._main, bg=BG)
-        self._holder.pack(side="left", fill="both", expand=True, padx=(px(14), px(16)), pady=(0, px(16)))
+        self._holder.pack(side="left", fill="both", expand=True, padx=(px(20), px(22)), pady=(px(18), px(18)))
         self._analog = AnalogPage(self._holder, t, self._act, self._on_pick_channel)
         self._analog.choose("R", 5)
+        self._walksnail = WalksnailPage(
+            self._holder,
+            t,
+            self._act,
+            on_start=self._on_ws_start,
+            on_bind=self._on_ws_bind,
+            on_stop=self._on_ws_stop,
+            on_install_save=self._on_ws_install_save,
+            on_refresh_live=self._on_ws_refresh_live,
+            on_check_radar=self._on_ws_check_radar,
+        )
         self._osd = OsdPage(
             self._holder,
             t,
@@ -209,6 +310,18 @@ class OpenN3DisplayApp(tk.Tk):
             on_set_fastusb=self._on_integra_set_fastusb,
             on_open_releases=self._on_open_releases,
             on_log=self._log,
+            on_v2_sync_font=self._on_v2_sync_font,
+            on_v2_set_dvr=self._on_v2_set_dvr,
+            on_v2_toggle_rmvt=self._on_v2_toggle_rmvt,
+            on_g2_toggle_pc_stream=self._on_g2_toggle_pc_stream,
+            on_g3_enable_adb=self._on_g3_enable_adb,
+            on_g3_sync_font=self._on_g3_sync_font,
+            on_sound_test_goggles=self._on_sound_test_goggles,
+            on_sound_install_goggles=self._on_sound_install_goggles,
+            on_sound_restore_goggles=self._on_sound_restore_goggles,
+            on_logo_install_goggles=self._on_logo_install_goggles,
+            on_logo_restore_goggles=self._on_logo_restore_goggles,
+            on_check_ecosystem=self._on_check_ecosystem,
         )
         self._stream = StreamPage(self._holder, t, self._act, self._change_settings, self.cfg, monitor_count())
         self._device = DevicePage(
@@ -217,16 +330,53 @@ class OpenN3DisplayApp(tk.Tk):
             self._act,
             on_o4_boost_apply=self._on_o4_boost_apply,
             on_o4_boost_status=self._on_o4_boost_status,
+            on_telemetry_refresh=self._on_telemetry_refresh,
+            on_stick_apply=self._on_stick_apply,
         )
         self._logs = LogsPage(self._holder, t, self._act, self._on_read_goggles_logs)
         self._pages: dict[str, Page] = {
             "Analog": self._analog,
+            "Walksnail": self._walksnail,
             "OSD": self._osd,
-            "Integra": self._integra,
+            "Brillen": self._integra,
             "Stream": self._stream,
             "Device": self._device,
             "Logs": self._logs,
         }
+
+    def _rebuild_lang_menu(self) -> None:
+        self._lang_menu.delete(0, "end")
+        active = i18n.get_language()
+        for code, label in i18n.language_menu_options():
+            mark = "  ✓" if code == active else ""
+            self._lang_menu.add_command(label=f"  {label}{mark}  ", command=lambda c=code: self._switch_language(c))
+
+    def _open_language_menu(self) -> None:
+        self._rebuild_lang_menu()
+        x = self._lang_btn.winfo_rootx()
+        y = self._lang_btn.winfo_rooty() + self._lang_btn.winfo_height()
+        self._lang_menu.tk_popup(x, y)
+
+    def _switch_language(self, lang_code: str) -> None:
+        actual = i18n.set_language(lang_code)
+        self.cfg.language = actual
+        try:
+            save_settings(self.cfg)
+        except Exception:
+            pass
+        self._apply_language()
+        self._render_now()
+
+    def _apply_language(self) -> None:
+        self._top_safe_lbl.configure(text="  ·  " + tr("top.safe_badge"))
+        self._lang_btn.update_button(text=f"🌐 {i18n.language_display()} ▾")
+        self._nav_grp_fly.configure(text=tr("nav.group.fly"))
+        self._nav_grp_sys.configure(text=tr("nav.group.sys"))
+        for name, button in self._nav.items():
+            button.update_button(text=tr(f"nav.{name}"))
+        self._side.apply_language()
+        for page in self._pages.values():
+            page.apply_language()
 
     def _select_page(self, name: str) -> None:
         self._page = name
@@ -241,7 +391,21 @@ class OpenN3DisplayApp(tk.Tk):
     def _render_now(self) -> None:
         self._render_pending = False
         self.m.log_tail = "\n".join(self._recent_log)
-        self._side.show(side(self.m))
+        side_info = side(self.m)
+        self._side.show(side_info)
+        if self.m.goggles is not None:
+            batt = f" · {self.m.goggles.battery} %" if self.m.goggles.battery is not None else ""
+            self._top_dot.configure(fg=OK)
+            self._top_goggle_lbl.configure(text=f"{side_info.name}{batt}")
+        else:
+            self._top_dot.configure(fg=SUB)
+            self._top_goggle_lbl.configure(text=tr("top.no_goggles"))
+        if self.m.app_update == "available" and self.m.app_new_version:
+            self._top_update_btn.update_button(text=tr("top.update_pill", version=self.m.app_new_version), enabled=True)
+            if not self._top_update_btn.winfo_manager():
+                self._top_update_btn.pack(side="right", padx=(0, self.theme.px(10)))
+        elif self._top_update_btn.winfo_manager():
+            self._top_update_btn.pack_forget()
         for name, button in self._nav.items():
             button.update_button(kind="nav_on" if name == self._page else "nav")
         page = self._pages[self._page]
@@ -856,7 +1020,12 @@ class OpenN3DisplayApp(tk.Tk):
 
     def _on_analog_record(self) -> None:
         action = "stop" if self.m.live.recording else "start"
-        self._analog_op("record", "Recording", lambda c: c.set_dvr(action), f"Recording didn't {action}")
+        self._analog_op(
+            "record",
+            "Recording",
+            lambda c: c.set_dvr(action),
+            "Recording didn't start" if action == "start" else "Recording didn't stop cleanly",
+        )
 
     def _on_analog_scan(self) -> None:
         found: list[dict[str, object]] = []
@@ -1395,21 +1564,303 @@ class OpenN3DisplayApp(tk.Tk):
 
         self._run_serialized_device_op("O4-BOOST", work, refresh_after=False)
 
+    def _on_telemetry_refresh(self) -> None:
+        """Read-only fetch of live Analog/CRT/LCD/O4 metrics from DJI Goggles N3."""
+        def work() -> None:
+            dev = DeviceController(self.cfg, on_log=self._log)
+            if self.cfg.auto_enable_adb:
+                ok_adb, msg_adb = dev.enable_adb_session()
+                if not ok_adb:
+                    from .telemetry import LiveTelemetry
+                    self._safe_after(0, lambda: self._device.set_telemetry(LiveTelemetry(connected=False, error=f"ADB Fehler: {msg_adb}")))
+                    return
+            t = read_live_telemetry(dev)
+            self._log(f"N3 Live Telemetry: lat={t.latency_tile[0]} crt={t.crt_tile[0]} lcd={t.lcd_tile[0]} stick={t.stick_invert}")
+            self._safe_after(0, lambda: self._device.set_telemetry(t))
+
+        self._tasks.submit_background("n3-telemetry", work)
+
+    def _on_stick_apply(self, mode: int) -> None:
+        """Persist 5D-Stick orientation (0=Normal, 1=Vertical, 2=180°) into N3 analog.conf."""
+        def work() -> None:
+            dev = DeviceController(self.cfg, on_log=self._log)
+            if self.cfg.auto_enable_adb:
+                ok_adb, msg_adb = dev.enable_adb_session()
+                if not ok_adb:
+                    self._safe_after(0, lambda: self._device.set_stick_feedback(f"ADB Fehler: {msg_adb}", ok=False))
+                    return
+            ok, msg = write_stick_invert(dev, mode)
+            self._log(f"5D-Stick [{mode}]: {msg}")
+            self._safe_after(0, lambda: self._device.set_stick_feedback(msg, ok=ok))
+
+        self._run_serialized_device_op("STICK-SET", work, refresh_after=False)
+
     def _on_integra_scan(self) -> None:
-        """Read-only ADB probe for a connected DJI Goggles Integra / Goggles 2 (HaloOS)."""
+        """Read-only multi-goggles scan across Goggles 2, Integra, Goggles V2, Goggles 3 & N3."""
         cfg = self.cfg
 
         def work() -> None:
-            info = detect_integra(cfg)
-            self._log(f"Integra scan: {info.summary_line}")
+            primary = detect_primary_goggle(cfg)
+            int_info = detect_integra(cfg) if primary.family in ("integra", "goggles_2") else None
+            v2_info = detect_goggles_v2(cfg) if primary.family == "goggles_v2" else None
+            g3_info = detect_goggles_3(cfg) if primary.family == "goggles_3" else None
+            summary = (
+                int_info.summary_line
+                if (int_info and int_info.connected)
+                else (
+                    v2_info.summary_line
+                    if (v2_info and (v2_info.connected or v2_info.usb_only))
+                    else (g3_info.summary_line if (g3_info and g3_info.connected) else primary.summary_line)
+                )
+            )
+            self._log(f"Multi-Goggles scan: {summary}")
 
             def show() -> None:
-                self._integra.show_integra_info(info)
-                self._osd.set_integra_feedback(info.summary_line, ok=info.connected)
+                self._integra.show_detected_overview(primary, int_info, v2_info, g3_info)
+                if int_info is not None:
+                    self._osd.set_integra_feedback(int_info.summary_line, ok=int_info.connected)
 
             self._safe_after(0, show)
 
-        self._tasks.submit_background("integra-scan", work)
+        self._tasks.submit_background("multi-goggles-scan", work)
+
+    def _on_v2_sync_font(
+        self,
+        style_or_name: str,
+        font_bytes: bytes | None,
+        fg_color: str,
+        fc_stack: str,
+        target_location: str,
+    ) -> None:
+        """Compile & push 4-page color WTFOS msp-osd PNGs to DJI FPV Goggles V2."""
+        cfg = self.cfg
+
+        def work() -> None:
+            try:
+                ok, msg = sync_4page_font_to_goggles_v2(
+                    style_or_name,
+                    custom_n3font=font_bytes,
+                    fg_color=fg_color,
+                    fc_stack=fc_stack,
+                    target_location=target_location,
+                    cfg=cfg,
+                    on_log=self._log,
+                )
+            except Exception as exc:
+                ok, msg = False, f"Goggles V2 Font-Sync Fehler: {exc}"
+            self._safe_after(0, lambda: self._integra.set_v2_font_feedback(msg, ok=ok))
+
+        self._tasks.submit_background("v2-sync-font", work)
+
+    def _on_v2_set_dvr(self, enable: bool) -> None:
+        """Safely toggle WTFOS msp-osd DVR .osd recording on DJI FPV Goggles V2."""
+        cfg = self.cfg
+
+        def work() -> None:
+            ok, msg = set_v2_msp_osd_dvr_recording(enable, cfg, on_log=self._log)
+            v2_info = detect_goggles_v2(cfg) if ok else None
+
+            def show() -> None:
+                if v2_info is not None:
+                    self._integra.show_detected_overview(detect_primary_goggle(cfg), v2_info=v2_info)
+                self._integra.set_v2_tweak_feedback(msg, ok=ok)
+
+            self._safe_after(0, show)
+
+        self._tasks.submit_background("v2-set-dvr", work)
+
+    def _on_g3_enable_adb(self) -> None:
+        """Enable volatile RAM-only DUML session ADB on DJI Goggles 3 (OpenDJI MIT handshake)."""
+        cfg = self.cfg
+
+        def work() -> None:
+            ok, msg = enable_goggles3_session_adb(cfg, on_log=self._log)
+            g3_info = detect_goggles_3(cfg) if ok else None
+
+            def show() -> None:
+                if g3_info is not None and g3_info.connected:
+                    self._integra.show_detected_overview(detect_primary_goggle(cfg), g3_info=g3_info)
+                self._integra.set_g3_adb_feedback(msg, ok=ok)
+
+            self._safe_after(0, show)
+
+        self._tasks.submit_background("g3-enable-adb", work)
+
+    def _on_g3_sync_font(self, style_or_name: str, font_bytes: bytes | None, fg_color: str) -> None:
+        """Compile & push BrightDJI font pack to DJI Goggles 3 without eMMC /vendor writes."""
+        cfg = self.cfg
+
+        def work() -> None:
+            try:
+                ok, msg = sync_font_to_goggles_3(
+                    style_or_name,
+                    custom_n3font=font_bytes,
+                    fg_color=fg_color,
+                    cfg=cfg,
+                    on_log=self._log,
+                )
+            except Exception as exc:
+                ok, msg = False, f"Goggles 3 Font-Sync Fehler: {exc}"
+            self._safe_after(0, lambda: self._integra.set_g3_font_feedback(msg, ok=ok))
+
+        self._tasks.submit_background("g3-sync-font", work)
+
+    def _on_v2_toggle_rmvt(self, start: bool) -> None:
+        """Start or stop Goggles V2 RMVT (`0x524d5654`) USB Bulk live preview on PC."""
+        if not start:
+            self._rmvt_viewer.stop()
+            self._integra.set_v2_tweak_feedback("Goggles V2 RMVT Live-Vorschau gestoppt.", ok=True)
+            return
+        ok, msg = self._rmvt_viewer.start(
+            on_exit=lambda m: self._safe_after(0, lambda: self._integra.set_v2_tweak_feedback(m, ok=True))
+        )
+        self._integra.set_v2_tweak_feedback(msg, ok=ok)
+
+    def _on_g2_toggle_pc_stream(self, start: bool, fps: int) -> None:
+        """Start or stop 100 fps Stock Virtual-Flight PC -> Goggles 2 / Integra USB stream."""
+        if not start:
+            self._g2_bridge.stop()
+            self._integra.set_g2_pc_feedback("Stock PC-Stream gestoppt.", ok=True)
+            return
+        ok, msg = self._g2_bridge.start(
+            fps=fps,
+            display_index=max(0, int(self.cfg.output_idx)),
+            on_status=lambda m, ok_st: self._safe_after(0, lambda: self._integra.set_g2_pc_feedback(m, ok=ok_st)),
+        )
+        self._integra.set_g2_pc_feedback(msg, ok=ok)
+
+    def _ensure_adb_if_n3_on_usb(self) -> None:
+        """If N3 is plugged in with ADB still off, turn on volatile session ADB automatically."""
+        if self.cfg.auto_enable_adb and goggles_on_usb() == "ready":
+            dev = DeviceController(self.cfg, on_log=self._log)
+            if not dev.adb_answers():
+                dev.enable_adb_session()
+
+    def _on_sound_test_goggles(self, sound_cfg: StartupSoundConfig) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            self._ensure_adb_if_n3_on_usb()
+            ok, msg = test_play_startup_sound_on_goggles(sound_cfg, cfg, on_log=self._log)
+            self._safe_after(0, lambda: self._integra.set_sound_feedback(msg, ok=ok))
+
+        self._tasks.submit_background("startup-sound-test", work)
+
+    def _on_sound_install_goggles(self, sound_cfg: StartupSoundConfig) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            self._ensure_adb_if_n3_on_usb()
+            ok, msg = install_startup_sound_on_goggles(sound_cfg, cfg, on_log=self._log)
+            self._safe_after(0, lambda: self._integra.set_sound_feedback(msg, ok=ok))
+
+        self._run_serialized_device_op("Installing startup sound", work, refresh_after=False)
+
+    def _on_sound_restore_goggles(self) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            self._ensure_adb_if_n3_on_usb()
+            ok, msg = restore_stock_startup_sound_on_goggles(cfg, on_log=self._log)
+            self._safe_after(0, lambda: self._integra.set_sound_feedback(msg, ok=ok))
+
+        self._run_serialized_device_op("Restoring startup sound", work, refresh_after=False)
+
+    def _on_logo_install_goggles(self, custom_bg_path: Path | None) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            self._ensure_adb_if_n3_on_usb()
+            ok, msg = install_boot_logo_on_goggles(cfg, custom_bg_path=custom_bg_path, on_log=self._log)
+            self._safe_after(0, lambda: self._integra.set_logo_feedback(msg, ok=ok))
+
+        self._run_serialized_device_op("Installing wallpaper", work, refresh_after=True)
+
+    def _on_logo_restore_goggles(self) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            self._ensure_adb_if_n3_on_usb()
+            ok, msg = restore_stock_boot_logo_on_goggles(cfg, on_log=self._log)
+            self._safe_after(0, lambda: self._integra.set_logo_feedback(msg, ok=ok))
+
+        self._run_serialized_device_op("Restoring stock wallpaper", work, refresh_after=True)
+
+    def _on_check_ecosystem(self) -> None:
+        def work() -> None:
+            reports = check_ecosystem_updates(per_repo_commits=5)
+            summary = format_radar_summary(reports)
+            ws_summary = format_walksnail_radar_summary(reports)
+            self._log(f"Ecosystem Update Radar:\n{summary}")
+            ok = any(r.status != "error" for r in reports)
+            self._safe_after(0, lambda: self._integra.set_radar_feedback(summary, ok=ok))
+            self._safe_after(0, lambda: self._walksnail.set_radar_feedback(ws_summary, ok=ok))
+
+        self._tasks.submit_background("ecosystem-radar-check", work)
+
+    def _on_ws_start(self, ws_cfg: WalksnailConfig) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            self._ensure_adb_if_n3_on_usb()
+            ok, msg = trigger_walksnail_action_on_n3("start", ws_cfg, cfg, on_log=self._log)
+            self._safe_after(0, lambda: self._walksnail.set_feedback(msg, ok=ok))
+
+        self._run_serialized_device_op("Starting Walksnail Avatar", work, refresh_after=False)
+
+    def _on_ws_bind(self, ws_cfg: WalksnailConfig) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            self._ensure_adb_if_n3_on_usb()
+            ok, msg = trigger_walksnail_action_on_n3("bind", ws_cfg, cfg, on_log=self._log)
+            self._safe_after(0, lambda: self._walksnail.set_feedback(msg, ok=ok))
+
+        self._run_serialized_device_op("Binding Walksnail VTX", work, refresh_after=False)
+
+    def _on_ws_stop(self) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            self._ensure_adb_if_n3_on_usb()
+            ok, msg = trigger_walksnail_action_on_n3("stop", WalksnailConfig(), cfg, on_log=self._log)
+            self._safe_after(0, lambda: self._walksnail.set_feedback(msg, ok=ok))
+
+        self._run_serialized_device_op("Stopping Walksnail Avatar", work, refresh_after=True)
+
+    def _on_ws_install_save(self, ws_cfg: WalksnailConfig) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            self._ensure_adb_if_n3_on_usb()
+            ok, msg = install_and_save_walksnail_on_n3(ws_cfg, cfg, on_log=self._log)
+            self._safe_after(0, lambda: self._walksnail.set_feedback(msg, ok=ok))
+
+        self._run_serialized_device_op("Installing Walksnail Avatar on N3", work, refresh_after=False)
+
+    def _on_ws_refresh_live(self) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            self._ensure_adb_if_n3_on_usb()
+            ok, st, msg = read_walksnail_live_from_n3(cfg)
+            self._safe_after(0, lambda: self._walksnail.show_live_status(st, msg, ok=ok))
+
+        self._tasks.submit_background("walksnail-live-telemetry", work)
+
+    def _on_ws_check_radar(self) -> None:
+        def work() -> None:
+            reports = [
+                r
+                for r in check_ecosystem_updates(per_repo_commits=5)
+                if any(s in WALKSNAIL_SUBSYSTEMS for s in r.tracked.subsystems)
+            ]
+            summary = format_walksnail_radar_summary(reports)
+            self._log(f"Walksnail / DSP Radar:\n{summary}")
+            ok = any(r.status != "error" for r in reports)
+            self._safe_after(0, lambda: self._walksnail.set_radar_feedback(summary, ok=ok))
+
+        self._tasks.submit_background("walksnail-radar-check", work)
 
     def _on_integra_apply_latency(self, target_buffers: int) -> None:
         """Apply reversible HaloOS halo_analog.sh bufferCount latency live-patch."""
@@ -1535,7 +1986,10 @@ class OpenN3DisplayApp(tk.Tk):
             return
         if self._closing:
             return
-        self._hotkey.stop()
+        for attr in ("_hotkey", "_rmvt_viewer", "_g2_bridge"):
+            helper = self.__dict__.get(attr)
+            if helper is not None:
+                helper.stop()
         self._stop_worker()
         if self._tasks.has_active_exclusive:
             last = "bringing the DJI screen back" if self._streaming else f"finishing first ({self._fsm.label})"

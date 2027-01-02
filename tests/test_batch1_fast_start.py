@@ -64,20 +64,20 @@ FULL = {"event0": ("gpio_keys", 904), "event1": ("ext_touch", 906), "event2": ("
     # The UI came up 93 s ago, whatever the stamp says (cold boot: the stamp was 17 s late).
     (FULL, "bootA 999", 100, ""),
     (FULL, "", 100, ""),
-    # Restarted 5 s ago while the stamp still describes the previous instance.
-    ({**FULL, "event3": ("omc_keys", 995)}, "bootA 950", 100, "10"),
+    # Restarted 3 s ago while the stamp still describes the previous instance.
+    ({**FULL, "event3": ("omc_keys", 997)}, "bootA 950", 100, "2"),
     # The newest of the UI's own devices counts, not gpio_keys (event0 is the kernel's).
-    ({**FULL, "event2": ("ext_key", 996)}, "bootA 950", 100, "11"),
+    ({**FULL, "event2": ("ext_key", 998)}, "bootA 950", 100, "3"),
     ({**FULL, "event0": ("gpio_keys", 999)}, "", 100, ""),
     # Socket bound, omc_keys not there yet: still starting, whatever the stamp says.
-    ({"event0": ("gpio_keys", 904), "event1": ("ext_touch", 999)}, "bootA 950", 100, "15"),
+    ({"event0": ("gpio_keys", 904), "event1": ("ext_touch", 999)}, "bootA 950", 100, "5"),
     # Node older than this boot (the clock was set after it was made) or in the future: use the stamp.
-    ({**FULL, "event1": ("ext_touch", 20), "event2": ("ext_key", 20), "event3": ("omc_keys", 20)}, "bootA 995", 100, "10"),
-    ({**FULL, "event3": ("omc_keys", 5000)}, "", 100, "15"),
+    ({**FULL, "event1": ("ext_touch", 20), "event2": ("ext_key", 20), "event3": ("omc_keys", 20)}, "bootA 998", 100, "3"),
+    ({**FULL, "event3": ("omc_keys", 5000)}, "", 100, "5"),
     # /proc/self/stat not usable, or the node cannot be read: the stamp decides, else the full wait.
-    (FULL, "bootA 990", None, "5"),
-    (FULL, "", None, "15"),
-    ({**FULL, "event3": ("omc_keys", None)}, "", 100, "15"),
+    (FULL, "bootA 997", None, "2"),
+    (FULL, "", None, "5"),
+    ({**FULL, "event3": ("omc_keys", None)}, "", 100, "5"),
 ])
 def test_settle_counts_from_the_ui_start(tmp_path: Path, nodes: dict[str, tuple[str, int | None]], stamp: str,
                                          uptime: int | None, expect: str) -> None:
@@ -96,15 +96,15 @@ def test_settle_counts_from_the_ui_start(tmp_path: Path, nodes: dict[str, tuple[
 # Every N3 cold boot: the clock is set from the gfsk RTC after omc_keys was made, so the node is
 # older than the boot. init's monotonic start time (3.9 s) + 1 s rounding + 4 s bring-up = 8 s.
 @pytest.mark.parametrize(("boottime", "stamp", "uptime", "expect"), [
-    ("3917071874", "", 20, "3"),
-    ("3917071874", "", 23, ""),
-    ("3917071874", "", 10, "13"),
-    ("3917071874", "", 6, "15"),           # still inside the bring-up allowance
-    ("3917071874", "bootA 995", 100, "10"),  # not early boot: may be another instance
-    ("3917071874", "", 60, "15"),
-    ("", "", 20, "15"),
-    ("917071874", "", 20, "15"),
-    ("garbage-value", "", 20, "15"),
+    ("3917071874", "", 11, "2"),
+    ("3917071874", "", 13, ""),
+    ("3917071874", "", 10, "3"),
+    ("3917071874", "", 6, "5"),            # still inside the bring-up allowance
+    ("3917071874", "bootA 998", 100, "3"), # not early boot: may be another instance
+    ("3917071874", "", 60, "5"),
+    ("", "", 20, "5"),
+    ("917071874", "", 20, "5"),
+    ("garbage-value", "", 20, "5"),
 ])
 def test_cold_boot_clock_step_does_not_restart_the_settle(tmp_path: Path, boottime: str, stamp: str,
                                                           uptime: int, expect: str) -> None:
@@ -164,7 +164,7 @@ def test_cold_boot_attaches_without_a_fixed_wait(tmp_path: Path) -> None:
     out = _cold_boot(tmp_path, ctx="u:r:start_dji_system:s0", bootmode="normal", binds_after=0).stdout.decode()
     assert "ATTACH naps=0" in out and "(UI up 18s)" in out and "LOOP" in out
     sup = _read("n3_menu_supervisor.sh")
-    assert "sleep 4" not in sup and "GLASSES_SETTLE_SEC=15" in sup
+    assert "sleep 4" not in sup and "GLASSES_SETTLE_SEC=5" in sup
     # The settle still runs before the UI is stopped for the menu.
     assert "stop_glasses_clean" in _func(sup, "launch_glasses_with_menu")
 

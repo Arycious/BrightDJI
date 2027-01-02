@@ -1,0 +1,627 @@
+{
+  "schema_version": 1,
+  "updated_at": "2027-01-02",
+  "project": "Arycious/BrightDJI",
+  "project_license": "GPL-3.0-or-later",
+  "evaluation_policy": "Always compare new upstream commits against our_baseline. Adopt MIT/GPL-2.0/GPL-3.0 improvements when they reduce latency, unlock new firmware versions, improve signal/video quality, or harden brick-safety. Never copy code from AGPL-3.0 watch_only repositories.",
+  "repos": [
+    {
+      "id": "openn3display",
+      "repo": "nitinbngowda/OpenN3Display",
+      "branch": "main",
+      "license": "GPL-3.0-or-later",
+      "policy": "direct_adopt",
+      "goggles": [
+        "n3"
+      ],
+      "subsystems": [
+        "analog_sdr",
+        "pc_stream",
+        "dvr",
+        "menu",
+        "persist_root",
+        "buzzer"
+      ],
+      "baseline_sha": "d23dc573bb45",
+      "baseline_date": "2026-12-30",
+      "our_baseline": "Synced v0.7.1 core stability + BrightDJI Zero-Flip CRT v2 (~3.2-3.5 ms steady slack, 24-line Strip 0 NTSC & PAL 50 Hz, post-O4 59.94 Hz recovery, 4-tap Catmull-Rom) + RT signal 37 survival (n3_rt_sig.h) + PR #85 Core 1-2 decode pinning (mask 6u) + receiver auto-restart (--resume/rx_state) + async renderer log pipe (n3_log_pipe.h) + L1C quick-DC dash fix (0x710152c8) + DJI album media_player_refresh + start-after-stop lock fix + Persistent Root #70 fast re-arm + clean Uninstall leftovers + PR #73/#74 + SET_STICK. Keeping our CRT/PAL/MP4/Clips stack instead of v0.7.0 fixed-60Hz scan_out & untested DJI-rec fallback; watching v0.7.1 LS-CMA (#83) & 20 MHz 4-ant hooks for future hook-compiler release."
+    },
+    {
+      "id": "openn3display_dev",
+      "repo": "nitinbngowda/OpenN3Display",
+      "branch": "dev",
+      "license": "GPL-3.0-or-later",
+      "policy": "direct_adopt",
+      "goggles": [
+        "n3"
+      ],
+      "subsystems": [
+        "analog_sdr",
+        "cvbs_demod",
+        "dvr",
+        "low_latency"
+      ],
+      "baseline_sha": "5844f8cfc36a",
+      "baseline_date": "2027-01-02",
+      "our_baseline": "Reviewed dev through 2027-01-02 (5844f8cfc36a): adopted PR #93 authoritative build-number firmware gate (29024=0900, 32056=1000, 35808=1100, 38448=1300 in compatibility.json, compat.py, goggles_detect.py & s2_avatar_rf_switch.sh) + 5-sensor median E3T SoC thermal readout, PR #89 (v0.7.2 strict DVR save verification, hex-transport avc.status parity, atomic rx_state & early-restart settings resend), PR #90 (owner-token /vendor window & toybox grep -E fix), PR #85 Core 1-2 decode pinning, and v0.7.1 stability fixes."
+    },
+    {
+      "id": "opendji",
+      "repo": "LAP87/OpenDJI",
+      "branch": "main",
+      "license": "MIT",
+      "policy": "direct_adopt",
+      "goggles": [
+        "n3",
+        "goggles_3",
+        "goggles_2",
+        "integra"
+      ],
+      "subsystems": [
+        "root_adb",
+        "analog_sdr",
+        "sparrow2",
+        "pigeon_sdr",
+        "mods",
+        "sounds",
+        "firmware_matrix",
+        "zv901_integra"
+      ],
+      "baseline_sha": "d09b412997db",
+      "baseline_date": "2027-01-01",
+      "our_baseline": "Bundled DUML 07/60..65 & 19/31 helpers for N3 0900 & G3 1400/1600; reviewed through d09b412997db (rc-gfsk-fpv3-sim O3 channel map & mode-3 C1 host tests, Neo 2 / RC-N3 / Motion 3 / TA/TEE #149-#151, no new N3/G3/G2/Integra root unlock yet); verified Integra ZV901 PR #127 upgrade-walk finding, N3 runtime SELinux init policy load (#131), N3 60 Hz camera-following findings (#145), and CEVA-X N3 live verification docs."
+    },
+    {
+      "id": "opengoggles_g3",
+      "repo": "morrob955/OpenGoggles",
+      "branch": "main",
+      "license": "MIT",
+      "policy": "direct_adopt_mit_only",
+      "goggles": [
+        "goggles_3"
+      ],
+      "subsystems": [
+        "persist_root",
+        "sparrow2",
+        "analog_sdr",
+        "menu"
+      ],
+      "baseline_sha": "938a80de1a8c",
+      "baseline_date": "2026-12-11",
+      "our_baseline": "G3 01.00.1600 session-ADB & font packs active; note: skip calm/field_calm in its daemon patch (tinkerglass AGPL-derived) and use our own GPL-3.0 s2_sdr_daemon demod."
+    },
+    {
+      "id": "second_sight_g3",
+      "repo": "earlynerd/second-sight",
+      "branch": "main",
+      "license": "MIT",
+      "policy": "direct_adopt",
+      "goggles": [
+        "goggles_3"
+      ],
+      "subsystems": [
+        "sd_card_os",
+        "kexec",
+        "root_adb"
+      ],
+      "baseline_sha": "10729874f841",
+      "baseline_date": "2026-12-31",
+      "our_baseline": "Detects G3ROOT / G3SDADB on G3 builds 35808 (01.00.1500) & 38460 (01.00.1600) with zero internal eMMC writes; reviewed 2026-12-31 updates (kmemleak=off, skip 12 MiB crashkernel, SD-backed /dev/unrd, blackbox spc_manager fix) + PR #1 38460 runtime parity fix (150 MiB lz4 zram swap + sd_boot_init.sh + SELinux Enforcing restore on failed kexec)."
+    },
+    {
+      "id": "openg2",
+      "repo": "unRealityWorks/OpenG2",
+      "branch": "main",
+      "license": "MIT",
+      "policy": "direct_adopt",
+      "goggles": [
+        "goggles_2",
+        "integra"
+      ],
+      "subsystems": [
+        "root_adb",
+        "display_graph0",
+        "tinyalsa_audio",
+        "analog_sdr"
+      ],
+      "baseline_sha": "30a3668888f2",
+      "baseline_date": "2026-12-16",
+      "our_baseline": "Watching ZV900 V01.14 root, libtinyalsa audio playback, and upcoming OpenG2 Pigeon analog SDR."
+    },
+    {
+      "id": "goggles_bridge",
+      "repo": "Ammaar-Alam/goggles-bridge",
+      "branch": "main",
+      "license": "GPL-3.0-or-later",
+      "policy": "direct_adopt",
+      "goggles": [
+        "goggles_2",
+        "integra"
+      ],
+      "subsystems": [
+        "pc_stream",
+        "virtual_flight",
+        "duml_v1",
+        "low_latency"
+      ],
+      "baseline_sha": "8b54eeb5ac27",
+      "baseline_date": "2026-12-22",
+      "our_baseline": "Integrated 100 fps (~12 ms) stock-firmware PC -> Goggles 2 & Integra USB Virtual-Flight bridge (g2_stock_bridge.py)."
+    },
+    {
+      "id": "dji_goggles_cast",
+      "repo": "0x902/dji-goggles-cast",
+      "branch": "main",
+      "license": "GPL-3.0-or-later",
+      "policy": "direct_adopt",
+      "goggles": [
+        "goggles_2",
+        "integra"
+      ],
+      "subsystems": [
+        "pc_stream",
+        "virtual_flight"
+      ],
+      "baseline_sha": "f1c5a2bd008f",
+      "baseline_date": "2026-12-02",
+      "our_baseline": "Covered by g2_stock_bridge.py; watch for auto-start / driver UX improvements."
+    },
+    {
+      "id": "metastreamer",
+      "repo": "350d/metastreamer",
+      "branch": "main",
+      "license": "GPL-3.0-or-later",
+      "policy": "direct_adopt",
+      "goggles": [
+        "goggles_2",
+        "integra",
+        "goggles_3",
+        "n3"
+      ],
+      "subsystems": [
+        "live_out",
+        "logiclink_aoa",
+        "telemetry",
+        "camera_control"
+      ],
+      "baseline_sha": "2e819e83d4ea",
+      "baseline_date": "2026-12-11",
+      "our_baseline": "Integrated LogicLink 0x574A stock-firmware H.264 AOA video + registration in Android APK (LogicLinkAoaHelper.java); watch for live telemetry & camera setting commands."
+    },
+    {
+      "id": "ymirror",
+      "repo": "YLabs-FPV/YMirror",
+      "branch": "main",
+      "license": "GPL-3.0-or-later",
+      "policy": "direct_adopt",
+      "goggles": [
+        "goggles_2",
+        "integra"
+      ],
+      "subsystems": [
+        "phone_to_goggles",
+        "pc_stream"
+      ],
+      "baseline_sha": "c0a1d6ac61b6",
+      "baseline_date": "2026-12-11",
+      "our_baseline": "Watch for Android-screen-to-Goggles2/Integra mirroring."
+    },
+    {
+      "id": "wtfos",
+      "repo": "fpv-wtf/wtfos",
+      "branch": "main",
+      "license": "MIT",
+      "policy": "direct_adopt",
+      "goggles": [
+        "goggles_v2"
+      ],
+      "subsystems": [
+        "root_adb",
+        "dinit",
+        "package_manager"
+      ],
+      "baseline_sha": "f25c7502aeff",
+      "baseline_date": "2025-04-13",
+      "our_baseline": "Full WTFOS detection, dinit.d startup sound unit, and /blackbox + SD integration in goggles_v2.py."
+    },
+    {
+      "id": "msp_osd",
+      "repo": "fpv-wtf/msp-osd",
+      "branch": "main",
+      "license": "GPL-3.0-or-later",
+      "policy": "direct_adopt",
+      "goggles": [
+        "goggles_v2"
+      ],
+      "subsystems": [
+        "fonts_osd",
+        "dvr_osd",
+        "msp_displayport"
+      ],
+      "baseline_sha": "ef9d906cf43a",
+      "baseline_date": "2024-11-28",
+      "our_baseline": "Full 4-Page Color PNG Font Engine (96x9216 HD & 144x13824 SD) for BF 4.5+, INAV, ArduPilot, Kiss & Quicksilver + rec_enabled toggle."
+    },
+    {
+      "id": "voc_poc",
+      "repo": "fpv-wtf/voc-poc",
+      "branch": "master",
+      "license": "MIT",
+      "policy": "direct_adopt",
+      "goggles": [
+        "goggles_v2"
+      ],
+      "subsystems": [
+        "live_out",
+        "rmvt_usb"
+      ],
+      "baseline_sha": "ce58c2a2feaf",
+      "baseline_date": "2023-09-04",
+      "our_baseline": "Integrated RMVT (0x524d5654) USB bulk live video out in both PC (rmvt_live_out.py) and Android APK (IntegraUsbStreamer.java)."
+    },
+    {
+      "id": "digiview_android",
+      "repo": "fpvout/DigiView-Android",
+      "branch": "master",
+      "license": "MIT",
+      "policy": "direct_adopt",
+      "goggles": [
+        "goggles_v2",
+        "goggles_2",
+        "integra"
+      ],
+      "subsystems": [
+        "live_out",
+        "android_usb"
+      ],
+      "baseline_sha": "42ae75d2eab0",
+      "baseline_date": "2022-05-26",
+      "our_baseline": "Android MediaCodec H.264 + :8080 iPhone Wi-Fi hotspot relay built into OpenN3Field-Android.apk."
+    },
+    {
+      "id": "wtfos_tweaks",
+      "repo": "fpv-wtf/wtfos-tweaks",
+      "branch": "main",
+      "license": "MIT",
+      "policy": "direct_adopt",
+      "goggles": [
+        "goggles_v2"
+      ],
+      "subsystems": [
+        "dinit",
+        "safety_tweaks"
+      ],
+      "baseline_sha": "b3a3da223bec",
+      "baseline_date": "2023-03-19",
+      "our_baseline": "Used dinit scripted boot service convention for Goggles V2 custom startup sound."
+    },
+    {
+      "id": "fix_bind_loss_v2",
+      "repo": "Slayerwen/fix-bind-loss-o3-vista",
+      "branch": "main",
+      "license": "MIT",
+      "policy": "direct_adopt",
+      "goggles": [
+        "goggles_v2"
+      ],
+      "subsystems": [
+        "o3_vista_bind"
+      ],
+      "baseline_sha": "217e03a213e6",
+      "baseline_date": "2026-12-23",
+      "our_baseline": "Read-only bind-fix presence check integrated in goggles_v2.py; watch for multi-firmware stability."
+    },
+    {
+      "id": "v2_analog_sdr_mit",
+      "repo": "neonlightzz/goggles-v2-analog-sdr",
+      "branch": "main",
+      "license": "MIT",
+      "policy": "direct_adopt",
+      "goggles": [
+        "goggles_v2"
+      ],
+      "subsystems": [
+        "analog_sdr",
+        "pigeon_v1"
+      ],
+      "baseline_sha": "0ff9a58831f4",
+      "baseline_date": "2026-12-30",
+      "our_baseline": "RAM-only (/tmp) Cortex-A7 NEON 5.8 GHz analog SDR PoC; README now points to GPL-3.0 working app neonlightzz/tinkerv2 (tracked separately)."
+    },
+    {
+      "id": "v2_tinkerv2_gpl3",
+      "repo": "neonlightzz/tinkerv2",
+      "branch": "main",
+      "license": "GPL-3.0",
+      "policy": "direct_adopt",
+      "goggles": [
+        "goggles_v2"
+      ],
+      "subsystems": [
+        "analog_sdr",
+        "pigeon_v1",
+        "menu"
+      ],
+      "baseline_sha": "ce412f2165f2",
+      "baseline_date": "2026-12-31",
+      "our_baseline": "Working GPL-3.0 Goggles V2 Analog FPV menu app (v0.3.0: WTFOS 01.00.0607 + V01.07.0000 radio fingerprint support, ~26-28 fps NTSC / ~20-23 fps PAL, macOS/Linux installers, early version without DVR yet); watching for higher FPS / DVR maturity."
+    },
+    {
+      "id": "v2_analog_gpl2",
+      "repo": "jesuslg123/dji-goggles-v2-analog",
+      "branch": "main",
+      "license": "GPL-2.0",
+      "policy": "check_gpl2_only_vs_or_later",
+      "goggles": [
+        "goggles_v2"
+      ],
+      "subsystems": [
+        "analog_sdr",
+        "pigeon_v1"
+      ],
+      "baseline_sha": "a4b54c1dc0a2",
+      "baseline_date": "2027-01-01",
+      "our_baseline": "GPL-2.0 secondary V2 analog SDR reference (XC4500 DSP scheduler / DDR fetch throughput & DVR notes); prefer MIT/GPL-3.0 neonlightzz repos for bundling."
+    },
+    {
+      "id": "v2_moonlight_shim",
+      "repo": "fpv-wtf/dji-moonlight-shim",
+      "branch": "main",
+      "license": "GPL-3.0-or-later",
+      "policy": "direct_adopt",
+      "goggles": [
+        "goggles_v2"
+      ],
+      "subsystems": [
+        "pc_stream"
+      ],
+      "baseline_sha": "9ed70cb72739",
+      "baseline_date": "2023-04-09",
+      "our_baseline": "Reference for PC -> rooted Goggles V2 streaming."
+    },
+    {
+      "id": "v2_bridge",
+      "repo": "MattBodey/v2-bridge",
+      "branch": "main",
+      "license": "GPL-3.0-or-later",
+      "policy": "direct_adopt",
+      "goggles": [
+        "goggles_v2"
+      ],
+      "subsystems": [
+        "pc_stream"
+      ],
+      "baseline_sha": "88bab998ac62",
+      "baseline_date": "2026-11-09",
+      "our_baseline": "Desktop streamer companion for dji-moonlight-shim on Goggles V2."
+    },
+    {
+      "id": "shramko_watch",
+      "repo": "AndriiShramko/shramko-goggles-link",
+      "branch": "main",
+      "license": "AGPL-3.0",
+      "policy": "concept_watch_only_never_copy_code",
+      "goggles": [
+        "goggles_3",
+        "integra",
+        "goggles_2",
+        "n3"
+      ],
+      "subsystems": [
+        "pc_stream",
+        "headtracking"
+      ],
+      "baseline_sha": "e1202838ecbb",
+      "baseline_date": "2026-12-30",
+      "our_baseline": "AGPL-3.0: NEVER copy code! Watch feature announcements/changelog only (v1.10.3 AR gates UI links)."
+    },
+    {
+      "id": "shramko_analog_watch",
+      "repo": "AndriiShramko/shramko-analog-fpv-link",
+      "branch": "main",
+      "license": "AGPL-3.0",
+      "policy": "concept_watch_only_never_copy_code",
+      "goggles": [
+        "n3",
+        "goggles_3",
+        "integra"
+      ],
+      "subsystems": [
+        "analog_sdr",
+        "zv901_integra"
+      ],
+      "baseline_sha": "5dc15b0365a8",
+      "baseline_date": "2027-01-02",
+      "our_baseline": "AGPL-3.0: NEVER copy code! Watch Integra (Issue #74) & N3/G3 analog compatibility announcements only (reviewed through #421 ar-gates-size, no Integra root breakthrough)."
+    },
+    {
+      "id": "tinkerglass_watch",
+      "repo": "tinkerglass-org/tinkerglass",
+      "branch": "main",
+      "license": "AGPL-3.0",
+      "policy": "concept_watch_only_never_copy_code",
+      "goggles": [
+        "goggles_3"
+      ],
+      "subsystems": [
+        "mods",
+        "ofdm"
+      ],
+      "baseline_sha": "7cc0e646037b",
+      "baseline_date": "2027-01-01",
+      "our_baseline": "AGPL-3.0: NEVER copy code! Watch firmware compatibility notices only (N3 01.00.1500 PR #358 & web panel capture bitmap #356/#402)."
+    },
+    {
+      "id": "sparrow2_research_mit",
+      "repo": "old-Jerry/sparrow2-research",
+      "branch": "main",
+      "license": "MIT",
+      "policy": "direct_adopt",
+      "goggles": [
+        "n3",
+        "goggles_3"
+      ],
+      "subsystems": [
+        "sparrow2",
+        "cevax_dsp",
+        "walksnail",
+        "ofdm"
+      ],
+      "baseline_sha": "63d7668a3373",
+      "baseline_date": "2026-12-31",
+      "our_baseline": "Clean-room MIT Sparrow2 SoC manual, CMSIS-SVD/C99 register map, DSP scatter/startup chain, and platforms.yaml verifying N3 (zv300) 5-core CEVA-X layout & inverted SPI0/SPI1 dual-RFIC antenna mapping (SPI0=Ant 2&3)."
+    },
+    {
+      "id": "open8030_mit",
+      "repo": "mh1412/Open8030",
+      "branch": "main",
+      "license": "MIT",
+      "policy": "direct_adopt",
+      "goggles": [
+        "n3",
+        "goggles_3"
+      ],
+      "subsystems": [
+        "walksnail",
+        "ofdm",
+        "ar8030"
+      ],
+      "baseline_sha": "e6185a6d5cae",
+      "baseline_date": "2026-12-16",
+      "our_baseline": "MIT Zephyr AR8030 OFDM radio firmware & receiver quality reporting reference for our clean-room BrightDJI Walksnail/Artosyn stack."
+    },
+    {
+      "id": "artosyn_re_spec",
+      "repo": "mh1412/Artosyn-Reverse-Engineering",
+      "branch": "master",
+      "license": "SPEC-DOCS",
+      "policy": "spec_reference_only",
+      "goggles": [
+        "n3",
+        "goggles_3"
+      ],
+      "subsystems": [
+        "walksnail",
+        "ofdm",
+        "ar9201",
+        "ar8030"
+      ],
+      "baseline_sha": "fdc98c3ea20c",
+      "baseline_date": "2026-12-08",
+      "our_baseline": "Public protocol & waveform specifications for AR9201 (Avatar Moonlight / Mini 1S / V2: 22.4/44.8 MS/s, 2048/4096-FFT, 1/8 CP, A-only training, 4x384 BPSK FCH, 2304-bit WiMAX QC-LDPC, 24x288B HEVC records, 5 MHz broadcast wakeup). Used strictly as factual protocol spec."
+    },
+    {
+      "id": "fpvos_gpl3",
+      "repo": "gehee/fpvOS",
+      "branch": "next",
+      "license": "GPL-3.0",
+      "policy": "direct_adopt",
+      "goggles": [
+        "n3",
+        "goggles_3"
+      ],
+      "subsystems": [
+        "walksnail",
+        "ofdm",
+        "osd"
+      ],
+      "baseline_sha": "2e4d9be5b18a",
+      "baseline_date": "2027-01-02",
+      "our_baseline": "GPL-3.0 digital FPV ground/air link management, 0x80 HEVC stream framing, 0xFE 0xA5 MSP DisplayPort HD OSD / VTX command architecture, and reviewed PR #82 HGLRC Draco Lite Air Unit (AR8030 + SC231AI fpv/night/race camera ISP tuning tiers)."
+    },
+    {
+      "id": "pandoraos_gpl3",
+      "repo": "PandorasBuechse/PandoraOS",
+      "branch": "main",
+      "license": "GPL-3.0",
+      "policy": "direct_adopt",
+      "goggles": [
+        "n3",
+        "goggles_3"
+      ],
+      "subsystems": [
+        "walksnail",
+        "ofdm",
+        "low_latency"
+      ],
+      "baseline_sha": "1b108bc5c958",
+      "baseline_date": "2027-01-01",
+      "our_baseline": "GPL-3.0 PandoraOS 2.1 full source release: low-latency digital FPV optimizations on fpvOS (capped 3-retry fast ARQ instead of 100-retry stalls + HEVC strip/slice repair integrated into our Walksnail Race / Brechstange mode)."
+    },
+    {
+      "id": "walksnail_vrx_uart_mit",
+      "repo": "maks421400-lgtm/Walksnail-Ascent-VRX-UART",
+      "branch": "main",
+      "license": "MIT",
+      "policy": "direct_adopt",
+      "goggles": [
+        "n3",
+        "goggles_3"
+      ],
+      "subsystems": [
+        "walksnail",
+        "osd",
+        "telemetry"
+      ],
+      "baseline_sha": "9e4be3eb0032",
+      "baseline_date": "2026-10-27",
+      "our_baseline": "MIT Walksnail VRX UART control, channel/power command & telemetry protocol reference."
+    },
+    {
+      "id": "open_avatar_watch",
+      "repo": "Rockthecasbahh/open-avatar",
+      "branch": "main",
+      "license": "AGPL-3.0",
+      "policy": "concept_watch_only_never_copy_code",
+      "goggles": [
+        "goggles_3",
+        "n3"
+      ],
+      "subsystems": [
+        "walksnail",
+        "ofdm",
+        "cevax_dsp"
+      ],
+      "baseline_sha": "234f181db17d",
+      "baseline_date": "2027-01-01",
+      "our_baseline": "AGPL-3.0: NEVER copy code! Reviewed v0.9.4 release notes (G3 1600 bench-only: busy-air sub-band & 4-ant interference weighting, but new sticky 7-9 Mbps low-bitrate bug) and open PR #1 metadata (N3 1500 offline test-pattern player only, NO radio/DSP/TX/bind). Our clean-room GPL-3.0 BrightDJI N3 0900 stack includes textbook 16-subband inverse-variance LLR weighting, 4-ant IRC spatial whitening, non-sticky post-LDPC bitrate recovery, VSYNC phase-lock (~25.1-25.8 ms), and 2.5s TDMA obstacle flywheel."
+    },
+    {
+      "id": "openofdm_fpvos_watch",
+      "repo": "OpenOFDM/tinkerglass-mod-fpvos",
+      "branch": "main",
+      "license": "AGPL-3.0",
+      "policy": "concept_watch_only_never_copy_code",
+      "goggles": [
+        "goggles_3",
+        "n3"
+      ],
+      "subsystems": [
+        "walksnail",
+        "ofdm",
+        "cevax_dsp"
+      ],
+      "baseline_sha": "d3d94d902121",
+      "baseline_date": "2027-01-01",
+      "our_baseline": "AGPL-3.0: NEVER copy code! Watch release announcements & N3/G3 firmware compatibility notes only."
+    },
+    {
+      "id": "openofdm_watch",
+      "repo": "OpenOFDM/openofdm",
+      "branch": "main",
+      "license": "AGPL-3.0",
+      "policy": "concept_watch_only_never_copy_code",
+      "goggles": [
+        "goggles_3",
+        "n3"
+      ],
+      "subsystems": [
+        "ofdm",
+        "cevax_dsp"
+      ],
+      "baseline_sha": "d744b938a818",
+      "baseline_date": "2026-12-27",
+      "our_baseline": "AGPL-3.0: NEVER copy code! Watch high-level N3/G3 OFDM compatibility milestones only."
+    }
+  ]
+}

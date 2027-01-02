@@ -16,6 +16,7 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$ExpectedZadigSha = "4ECAA95DF3DA3621486A043AEF8B3050B8BAFE7C901402871E816229EF82039B"
 
 # FILES.sha256 lists every file of a package with its SHA-256 (LF, paths with "/"). The in-app
 # updater (src/openn3display/update.py) checks each unpacked file against it.
@@ -131,7 +132,6 @@ try {
             (Join-Path $env:USERPROFILE ".openn3display\tools\zadig-2.9.exe")
         ) | Where-Object { Test-Path $_ } | Select-Object -First 1
         if ($SingleZadig) {
-            $ExpectedZadigSha = "4ECAA95DF3DA3621486A043AEF8B3050B8BAFE7C901402871E816229EF82039B"
             if ((Get-FileHash -Path $SingleZadig -Algorithm SHA256).Hash.ToUpperInvariant() -eq $ExpectedZadigSha) {
                 Write-Host "Bundling SHA-256-verified Zadig 2.9 into SingleExe from $SingleZadig..."
                 $ExtraData += @("--add-data", "$SingleZadig;bin")
@@ -174,10 +174,13 @@ try {
         --name "OpenN3Display" `
         --paths "src" `
         --add-data "device\compatibility.json;device" `
+        --add-data "tools\upstream_repos.json;tools" `
+        --add-data "tools\cevax_asm.py;tools" `
         --add-data "device\prebuilt\mod_pc_display_exp.so;device\prebuilt" `
         --add-data "device\prebuilt\n3_video0_rx;device\prebuilt" `
         --add-data "device\prebuilt\SHA256SUMS.txt;device\prebuilt" `
         --add-data "device\prebuilt\analog;device\prebuilt\analog" `
+        --add-data "device\prebuilt\avatar;device\prebuilt\avatar" `
         --add-data "device\scripts\run_pcd_exp.sh;device\scripts" `
         --add-data "src\openn3display\ui\assets;openn3display\ui\assets" `
         --add-data "src\openn3display\update_swap.ps1;openn3display" `
@@ -232,7 +235,6 @@ try {
 
         $ZadigSrc = Join-Path $Root "host\tools\zadig-2.9.exe"
         if (Test-Path $ZadigSrc) {
-            $ExpectedZadigSha = "4ECAA95DF3DA3621486A043AEF8B3050B8BAFE7C901402871E816229EF82039B"
             $GotZadigSha = (Get-FileHash -Path $ZadigSrc -Algorithm SHA256).Hash.ToUpperInvariant()
             if ($GotZadigSha -ne $ExpectedZadigSha) {
                 throw "Zadig SHA-256 mismatch at $ZadigSrc (expected $ExpectedZadigSha, got $GotZadigSha)"

@@ -98,6 +98,7 @@ static void write_trigger(const char *c) { writes++; snprintf(last, sizeof last,
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 int main(void)
 {
+    (void)notes;
 @MAIN@
     return 0;
 }

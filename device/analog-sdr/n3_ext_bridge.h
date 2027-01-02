@@ -16,6 +16,7 @@
 #include "n3_analog_boost.h"
 
 static void save_analog_conf(const input_ctl_t *ic);
+static void poll_external_analog_conf(void);
 
 static struct {
     pthread_mutex_t lock;
@@ -218,6 +219,7 @@ static void n3_ext_bg_poll(void)
     }
 
     int changed = 0;
+    poll_external_analog_conf();
     if (stat(OSD_CONF_PATH, &st) == 0) {
         if (!inited || st.st_mtime != last_osd.st_mtime || st.st_size != last_osd.st_size || st.st_ino != last_osd.st_ino) {
             last_osd = st;
